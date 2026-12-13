@@ -44,6 +44,7 @@
 #include <sc_game_events.h>
 #include "sco_lua.h"
 #include "sco_lua_game.h"   // sco.datacore, sco.game.* and the game.* payloads for Lua scripts
+#include <atomic>
 #include <filesystem>
 #include <cstring>
 #include <iterator>
@@ -51,7 +52,10 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "advapi32.lib")
 
-#pragma comment(linker, "/export:DirectInput8Create=C:\\Windows\\System32\\dinput8.DirectInput8Create,@1")
+#pragma comment(linker, "/export:XInputGetCapabilities=C:\\Windows\\System32\\xinput9_1_0.XInputGetCapabilities")
+#pragma comment(linker, "/export:XInputGetDSoundAudioDeviceGuids=C:\\Windows\\System32\\xinput9_1_0.XInputGetDSoundAudioDeviceGuids")
+#pragma comment(linker, "/export:XInputGetState=C:\\Windows\\System32\\xinput9_1_0.XInputGetState")
+#pragma comment(linker, "/export:XInputSetState=C:\\Windows\\System32\\xinput9_1_0.XInputSetState")
 
 static const wchar_t* kTargetModule = L"StarCitizen.exe";
 
@@ -66,12 +70,16 @@ static HANDLE g_startupDone = nullptr;
 static uint8_t* g_entry = nullptr;
 static uint8_t g_entrySaved[12];
 static constexpr DWORD kGateTimeoutMs = 60000;
+static std::atomic<bool> g_startupGateReleased{false};
+static std::atomic<DWORD> g_mainThreadId{0};
 
 static void ReleaseStartupGate() {
+    g_startupGateReleased.store(true, std::memory_order_release);
     if (g_startupDone) SetEvent(g_startupDone);
 }
 
 extern "C" void StartupGateWait() {
+    g_mainThreadId.store(GetCurrentThreadId(), std::memory_order_release);
     const DWORD waited = WaitForSingleObject(g_startupDone, kGateTimeoutMs);
     if (!sco::hook::WriteCode(g_entry, g_entrySaved, sizeof(g_entrySaved)))
         TerminateProcess(GetCurrentProcess(), 0xC0DE0001);   // the entry would run our jump forever
@@ -402,6 +410,13 @@ static void ApplyRelocationSwitch() {
 #endif
 }
 
+static bool GameReadersQuiesced(void*) noexcept {
+    // Prepare runs while StartupGateWait holds the game's main thread before the entry point.
+    // Start runs synchronously on the game's main thread inside GetMsgProc.
+    return !g_startupGateReleased.load(std::memory_order_acquire) ||
+           GetCurrentThreadId() == g_mainThreadId.load(std::memory_order_acquire);
+}
+
 static bool PrepareHostKit() {
     ApplyRelocationSwitch();
     sco::app::Platform pf;
@@ -441,10 +456,22 @@ static bool PrepareHostKit() {
     // do not disable DataCore or resurrect the old private pack loader to bypass it.
     pf.dataCore = true;
 #ifdef SCO_OFFLINE_G1_HOST
+    HMODULE pinnedSelf = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&PrepareHostKit), &pinnedSelf)) {
+        Log("[app] offline startup unavailable: failed to pin mod module for ProcessRetained");
+        return false;
+    }
+    pf.gameReadersQuiesced = GameReadersQuiesced;
+    pf.gameReadersContext = nullptr;
     static const sco::Image original = sco::ModuleImage();
+    static const auto kProcessRetainedOwner = std::make_shared<int>(0);
     sco::game::host::Options options;
+    options.composition = sco::game::host::Composition::ProcessRetained;
     options.inspect = InspectOfflineEnvironment;
     options.image = &original;
+    options.imageOwner = kProcessRetainedOwner;
+    options.resolverOwner = kProcessRetainedOwner;
     options.platform = std::move(pf);
     // D6: an admission refusal at load can be transient (firewall service not answering yet). Retry
     // only that case: Unavailable with the host back at Idle. Each attempt is a full fresh inspection
@@ -652,6 +679,7 @@ static DWORD WINAPI ModThread(LPVOID param) {
             "normally, not \"Run as administrator\", and untick \"Run this program as an administrator\" on StarCitizen.exe.");
 
     ReadStartOptions();
+    InstallCrashLine();
     StartOffline();
     ReleaseStartupGate();
     LogStartup();

@@ -135,7 +135,14 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
             Log("[crash] exception 0x%08lX in %s+0x%llX (%s 0x%llX), thread %lu", r->ExceptionCode, mod,
                 static_cast<unsigned long long>(at - base), r->ExceptionInformation[0] == 8 ? "executing" : r->ExceptionInformation[0] ? "writing" : "reading",
                 static_cast<unsigned long long>(r->ExceptionInformation[1]), GetCurrentThreadId());
-        else
+        else if (r->ExceptionCode == 0x2BADF00Du && r->NumberParameters >= 1 && r->ExceptionInformation[0]) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            const char* msg = reinterpret_cast<const char*>(r->ExceptionInformation[0]);
+            const bool readable = VirtualQuery(msg, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+                                  !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            Log("[crash] exception 0x%08lX in %s+0x%llX, msg=\"%.256s\", thread %lu", r->ExceptionCode, mod,
+                static_cast<unsigned long long>(at - base), readable ? msg : "<unreadable>", GetCurrentThreadId());
+        } else
             Log("[crash] exception 0x%08lX in %s+0x%llX, thread %lu", r->ExceptionCode, mod,
                 static_cast<unsigned long long>(at - base), GetCurrentThreadId());
         // The return addresses on the stack that point into a module: enough to see who called in.
@@ -158,7 +165,18 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     return g_prevFilter ? g_prevFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
+static LONG WINAPI EarlyCrashVeh(EXCEPTION_POINTERS* ep) {
+    if (ep && ep->ExceptionRecord) {
+        const DWORD code = ep->ExceptionRecord->ExceptionCode;
+        if (code == 0x2BADF00Du || code == EXCEPTION_ACCESS_VIOLATION)
+            CrashFilter(ep);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void InstallCrashLine() {
+    static bool vehInstalled = false;
+    if (!vehInstalled) { vehInstalled = true; AddVectoredExceptionHandler(1, EarlyCrashVeh); }
     LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(CrashFilter);
     if (prev != CrashFilter) g_prevFilter = prev;
 }

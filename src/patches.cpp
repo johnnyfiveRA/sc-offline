@@ -79,6 +79,7 @@ static PatchStatus PatchHandshakeGate() {
     return st;
 }
 
+
 static const uint8_t kNop5[] = { 0x0F, 0x1F, 0x44, 0x00, 0x00 };
 
 static PatchStatus PatchMegamapCase() {
@@ -123,6 +124,7 @@ static PatchStatus PatchBootIntoPU() {
     return st;
 }
 
+
 static bool BootIntoPURequested() {
     char value[16] = {};
     DWORD n = GetEnvironmentVariableA("SC_OFFLINE_BOOT_MAP", value, sizeof(value));
@@ -148,6 +150,7 @@ static PatchStatus PatchOfflineDbPath() {
     st.at = sites[0];
     return st;
 }
+
 
 static PatchStatus PatchOrLoopBound() {
     namespace feat = sco::game::features;
@@ -263,6 +266,7 @@ static PatchStatus PatchSocialGroupQueries() {
     return st;
 }
 
+
 static PatchStatus PatchServiceStreams() {
     // presence, analytics, trace, echo: echo has two stream functions.
     static const char* const kStreams[] = { "offline.service_stream.presence", "offline.service_stream.analytics",
@@ -307,6 +311,211 @@ static PatchStatus PatchNoProfilerServer() {
     return st;
 }
 
+
+static PatchStatus PatchLoginDataSkip() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.login_data_skip")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.login_data_skip");
+    st.sites = 1;
+    uint8_t jmp[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+    const int32_t rel = Rel32(site + 2) + 1;
+    memcpy(jmp + 1, &rel, sizeof(rel));
+    if (!WriteCode(site, jmp, sizeof(jmp), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+
+static PatchStatus PatchLoginStatusBypass() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.login_status_bypass")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.login_status_bypass");
+    st.sites = 1;
+    static const uint8_t kReturnOne[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };  // mov eax, 1; ret
+    if (!WriteCode(site, kReturnOne, sizeof(kReturnOne), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+
+static PatchStatus PatchSeedMissionScenarios() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.seed_mission_scenarios")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.seed_mission_scenarios");
+    st.sites = 1;
+    static const uint8_t kRet[] = { 0xC3 };
+    if (!WriteCode(site, kRet, sizeof(kRet), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+
+static PatchStatus PatchSeedDatabaseVersion() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.seed_database_version")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.seed_database_version");
+    st.sites = 1;
+    static const uint8_t kNop4[] = { 0x0F, 0x1F, 0x40, 0x00 };
+    if (!WriteCode(site + 5, kNop4, sizeof(kNop4), st.err) ||
+        !WriteCode(site + 21, kNop5, sizeof(kNop5), st.err)) {
+        st.result = PatchResult::ProtectFailed;
+        return st;
+    }
+    st.result = PatchResult::Applied;
+    st.at = site + 21;
+    return st;
+}
+
+static PatchStatus PatchOcHierarchyBypass() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.oc_hierarchy_bypass")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* src = sco::Sig("offline.request_oc_hierarchy_data");
+    uint8_t* dst = sco::Sig("offline.check_oc_hierarchy_data");
+    st.sites = 1;
+    uint8_t jmp[5] = { 0xE9, 0, 0, 0, 0 };
+    const int32_t rel = static_cast<int32_t>(dst - (src + 5));
+    memcpy(jmp + 1, &rel, sizeof(rel));
+    if (!WriteCode(src, jmp, sizeof(jmp), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = src;
+    return st;
+}
+
+static PatchStatus PatchWaitOcHierarchyBypass() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.wait_oc_hierarchy")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.request_and_wait_oc_hierarchy");
+    st.sites = 1;
+    // mov rax, rdx; mov byte ptr [rax], 1; mov dword ptr [rax + 8], 0; ret
+    static const uint8_t kDone[] = { 0x48, 0x89, 0xD0, 0xC6, 0x00, 0x01, 0xC7, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC3 };
+    if (!WriteCode(site, kDone, sizeof(kDone), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+
+static PatchStatus PatchRegisterOcHierarchyBypass() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.register_oc_hierarchy")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.register_oc_hierarchy");
+    st.sites = 1;
+    static const uint8_t kJumpToOnlineCheck[] = { 0xEB, 0x37 };
+    if (!WriteCode(site, kJumpToOnlineCheck, sizeof(kJumpToOnlineCheck), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+static PatchStatus PatchSpawnNodeIdBypass() {
+    PatchStatus st;
+    st.expected = 4;
+    if (!OfflineCapReady("offline.spawn_node_id")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* sites[4] = {
+        SigN("offline.spawn_node_id", 1),
+        SigN("offline.spawn_node_id", 2),
+        SigN("offline.spawn_node_id", 3),
+        sco::Sig("offline.spawn_geid"),
+    };
+    st.sites = 4;
+    static const uint8_t kJmp = 0xEB;
+    for (uint8_t* s : sites)
+        if (!WriteCode(s, &kJmp, 1, st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = sites[0];
+    return st;
+}
+
+static PatchStatus PatchWaitQueryPlayerData() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.wait_query_player_data")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig("offline.wait_query_player_data");
+    st.sites = 1;
+    // mov rax, rdx; mov byte ptr [rax], 1; mov dword ptr [rax + 8], 0; ret
+    static const uint8_t kDone[] = { 0x48, 0x89, 0xD0, 0xC6, 0x00, 0x01, 0xC7, 0x40, 0x08, 0x00, 0x00, 0x00, 0x00, 0xC3 };
+    if (!WriteCode(site, kDone, sizeof(kDone), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+static PatchStatus PatchAiPriorityStub(const char* cap, const char* checkSig, const char* unlockSig, size_t stolen) {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady(cap)) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* site = sco::Sig(checkSig);
+    uint8_t* unlock = sco::Sig(unlockSig);
+    st.sites = 1;
+    if (stolen < 5 || stolen > 15) { st.result = PatchResult::ProtectFailed; return st; }
+    uint8_t* cave = NearData(14 + stolen);
+    if (!cave) { st.result = PatchResult::ProtectFailed; return st; }
+
+    auto rel32Ok = [](intptr_t d) { return d >= INT32_MIN && d <= INT32_MAX; };
+    const intptr_t dUnlock = unlock - (cave + 9);
+    const intptr_t dBack = (site + stolen) - (cave + 9 + stolen + 5);
+    const intptr_t dCave = cave - (site + 5);
+    if (!rel32Ok(dUnlock) || !rel32Ok(dBack) || !rel32Ok(dCave)) {
+        st.result = PatchResult::ProtectFailed;
+        return st;
+    }
+
+    uint8_t stub[32]{};
+    stub[0] = 0x48; stub[1] = 0x85; stub[2] = 0xC0;                          // test rax, rax
+    stub[3] = 0x0F; stub[4] = 0x84;                                          // jz unlock
+    const int32_t rUnlock = static_cast<int32_t>(dUnlock);
+    memcpy(stub + 5, &rUnlock, 4);
+    memcpy(stub + 9, site, stolen);
+    stub[9 + stolen] = 0xE9;                                                 // jmp site+stolen
+    const int32_t rBack = static_cast<int32_t>(dBack);
+    memcpy(stub + 9 + stolen + 1, &rBack, 4);
+    memcpy(cave, stub, 9 + stolen + 5);
+
+    uint8_t jmp[15]{};
+    jmp[0] = 0xE9;
+    const int32_t rCave = static_cast<int32_t>(dCave);
+    memcpy(jmp + 1, &rCave, 4);
+    for (size_t i = 5; i < stolen; ++i) jmp[i] = 0x90;
+    if (!WriteCode(site, jmp, stolen, st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = site;
+    return st;
+}
+
+static PatchStatus PatchAiPriorityNullGuard() {
+    return PatchAiPriorityStub("offline.ai_priority_null_guard", "offline.ai_priority_null_check", "offline.ai_priority_unlock", 7);
+}
+
+static PatchStatus PatchAiPriorityLookupGuard() {
+    return PatchAiPriorityStub("offline.ai_priority_lookup_guard", "offline.ai_priority_lookup_null_check", "offline.ai_priority_lookup_unlock", 8);
+}
+
+static PatchStatus PatchResolveSpawnLocationFallback() {
+    PatchStatus st;
+    st.expected = 1;
+    if (!OfflineCapReady("offline.resolve_spawn_location_fallback")) { st.result = PatchResult::NotFound; return st; }
+    uint8_t* disp = sco::Sig("offline.resolve_spawn_location_invalid_jump");
+    uint8_t* fallback = sco::Sig("offline.resolve_spawn_location_fallback");
+    st.sites = 1;
+    const intptr_t d = fallback - (disp + 4);
+    if (d < INT32_MIN || d > INT32_MAX) { st.result = PatchResult::ProtectFailed; return st; }
+    const int32_t rel = static_cast<int32_t>(d);
+    if (!WriteCode(disp, reinterpret_cast<const uint8_t*>(&rel), sizeof(rel), st.err)) { st.result = PatchResult::ProtectFailed; return st; }
+    st.result = PatchResult::Applied;
+    st.at = disp;
+    return st;
+}
+
 static PatchStatus g_isOnlinePatch;
 static PatchStatus g_handshakePatch;
 static PatchStatus g_megamapCasePatch;
@@ -320,6 +529,18 @@ static PatchStatus g_socialGroupPatch;
 static PatchStatus g_serviceStreamsPatch;
 static PatchStatus g_remoteConsolePatch;
 static PatchStatus g_profilerServerPatch;
+static PatchStatus g_loginDataSkipPatch;
+static PatchStatus g_loginStatusBypassPatch;
+static PatchStatus g_seedScenariosPatch;
+static PatchStatus g_seedDbVersionPatch;
+static PatchStatus g_ocHierarchyPatch;
+static PatchStatus g_waitOcHierarchyPatch;
+static PatchStatus g_regOcHierarchyPatch;
+static PatchStatus g_spawnNodeIdPatch;
+static PatchStatus g_waitQueryPlayerPatch;
+static PatchStatus g_aiPriorityGuardPatch;
+static PatchStatus g_aiPriorityLookupGuardPatch;
+static PatchStatus g_resolveSpawnLocFallbackPatch;
 
 bool ApplyOfflinePatches() {
     const Section text = FindSection(".text"), rdata = FindSection(".rdata");
@@ -342,6 +563,18 @@ bool ApplyOfflinePatches() {
     g_serviceStreamsPatch = PatchServiceStreams();
     g_remoteConsolePatch = PatchRemoteConsoleLocal();
     g_profilerServerPatch = PatchNoProfilerServer();
+    g_loginDataSkipPatch = PatchLoginDataSkip();
+    g_loginStatusBypassPatch = PatchLoginStatusBypass();
+    g_seedScenariosPatch = PatchSeedMissionScenarios();
+    g_seedDbVersionPatch = PatchSeedDatabaseVersion();
+    g_ocHierarchyPatch = PatchOcHierarchyBypass();
+    g_waitOcHierarchyPatch = PatchWaitOcHierarchyBypass();
+    g_regOcHierarchyPatch = PatchRegisterOcHierarchyBypass();
+    g_spawnNodeIdPatch = PatchSpawnNodeIdBypass();
+    g_waitQueryPlayerPatch = PatchWaitQueryPlayerData();
+    g_aiPriorityGuardPatch = PatchAiPriorityNullGuard();
+    g_aiPriorityLookupGuardPatch = PatchAiPriorityLookupGuard();
+    g_resolveSpawnLocFallbackPatch = PatchResolveSpawnLocationFallback();
     return true;
 }
 
@@ -364,4 +597,16 @@ void LogOfflinePatches() {
     LogOfflinePatch("no reconnecting service streams (presence, analytics, trace, echo)", g_serviceStreamsPatch, "offline.service_streams");
     LogOfflinePatch("remote console only on this PC (127.0.0.1)", g_remoteConsolePatch, "offline.remote_console");
     LogOfflinePatch("no Optick profiler server (TCP 31318 closed)", g_profilerServerPatch, "offline.profiler_server");
+    LogOfflinePatch("skip LoginData.json when offline", g_loginDataSkipPatch, "offline.login_data_skip");
+    LogOfflinePatch("skip online login status check when offline", g_loginStatusBypassPatch, "offline.login_status_bypass");
+    LogOfflinePatch("skip mission scenario seeding when offline", g_seedScenariosPatch, "offline.seed_mission_scenarios");
+    LogOfflinePatch("skip database version seeding when offline", g_seedDbVersionPatch, "offline.seed_database_version");
+    LogOfflinePatch("skip OC hierarchy seeding when offline", g_ocHierarchyPatch, "offline.oc_hierarchy_bypass");
+    LogOfflinePatch("skip OC hierarchy wait when offline", g_waitOcHierarchyPatch, "offline.wait_oc_hierarchy");
+    LogOfflinePatch("skip OC hierarchy registration when offline", g_regOcHierarchyPatch, "offline.register_oc_hierarchy");
+    LogOfflinePatch("skip spawn node_id/GEID check when offline", g_spawnNodeIdPatch, "offline.spawn_node_id");
+    LogOfflinePatch("skip WaitForQueryPlayerData when offline", g_waitQueryPlayerPatch, "offline.wait_query_player_data");
+    LogOfflinePatch("guard null AI component in priority map", g_aiPriorityGuardPatch, "offline.ai_priority_null_guard");
+    LogOfflinePatch("guard null AI component in priority lookup", g_aiPriorityLookupGuardPatch, "offline.ai_priority_lookup_guard");
+    LogOfflinePatch("fallback spawn position when location id is 0", g_resolveSpawnLocFallbackPatch, "offline.resolve_spawn_location_fallback");
 }

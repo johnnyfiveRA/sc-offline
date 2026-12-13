@@ -234,6 +234,7 @@ endif()
 
 # WholeProgramOptimization + LinkTimeCodeGeneration in Release (/GL, /LTCG).
 set_target_properties(imgui dinput8 PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "xinput9_1_0")
 
 # --- sc-offline.exe -----------------------------------------------------------------------------
 # Console subsystem (CMake's default for an executable). No UAC setting: the manifest keeps the
@@ -247,6 +248,7 @@ target_compile_options(sc-offline PRIVATE ${SCO_COMMON_OPTIONS} /W3 /utf-8)
 # The window is ImGui on Direct3D 11 (the imgui target above; its INTERFACE libs bring d3d11 and dwmapi), and
 # the Plugins page edits a plugin's [settings] in its sco.storage database through sco-core's vendored
 # SQLite (sco_sqlite). The system libraries are also named by #pragma comment(lib) in launcher.cpp.
+target_include_directories(sc-offline PRIVATE "${SCO_CORE_SOURCE_DIR}/third_party/sqlite")
 target_link_libraries(sc-offline PRIVATE imgui sco_sqlite bcrypt shell32 shlwapi pathcch advapi32 ole32 winhttp user32 gdi32 comctl32)
 
 # --- test plugins (CI artifact "test-plugins"; never part of a release) ---------------------------

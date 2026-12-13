@@ -49,9 +49,8 @@ namespace offline_host {
 namespace { std::atomic<bool> retained{false}; }
 bool RestartRequired() noexcept { return retained.load(std::memory_order_acquire); }
 sco::Result Prepare(gh::Options options) {
-    // Core Prepare owns a private registry candidate, but this product cannot
-    // yet prove the image, resolver, reader and worker lifetimes it requires.
     if (RestartRequired() || !NativeActivationAvailable()) return sco::Result::Unavailable;
+    options.composition = gh::Composition::ProcessRetained;
     // Required game-pack hooks, never a shell WM_QUIT-only or private-loader fallback.
     options.quit = gh::QuitPolicy::Required;
     options.dataCoreHook = gh::DataCoreHook::Required;

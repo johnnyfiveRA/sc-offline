@@ -7,9 +7,9 @@
 //   1. find the game's Bin64 folder: --game <path>, else `game =` in sc-offline.ini, else the
 //      folder remembered from the last run, what the RSI Launcher recorded, the usual folders on
 //      every fixed drive, a bounded drive search, and finally a folder picker (see DetectBin64);
-//   2. self-checks: which dinput8.dll this is, whether the game updated, leftovers, Easy Anti-Cheat;
+//   2. self-checks: which xinput9_1_0.dll this is, whether the game updated, leftovers, Easy Anti-Cheat;
 //   3. set the SC_OFFLINE_* variables the mod reads, pointing at data\ next to this exe;
-//   4. start a helper (this exe again, `--helper`, no window) that copies dinput8.dll into Bin64
+//   4. start a helper (this exe again, `--helper`, no window) that copies xinput9_1_0.dll into Bin64
 //      and data\OfflineDB\default_1.xml into <channel>\user\client\0, backing up anything it
 //      replaces. The helper runs as administrator only when the game folder refuses a plain
 //      write; the game never does;
@@ -62,7 +62,7 @@
 #include "../src/third_party/imgui/imgui_internal.h"
 #include "localization_ui.h"
 // The plugins page edits a plugin's [settings] in its sco.storage database (sco-core's vendored SQLite).
-#include "../external/sco-core/third_party/sqlite/sqlite3.h"
+#include <sqlite3.h>
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 #pragma comment(lib, "bcrypt.lib")
@@ -950,8 +950,8 @@ static bool StageZip(const wstring& root, const wstring& zipPath, const std::str
         for (const ManifestFile& f : man.files) if (inPkg && !_wcsicmp(SafeRelPath(f.path).c_str(), sub.c_str())) { listed = true; break; }
         if (!listed) { Out("[!] the zip holds %ls, which its manifest doesn't list; nothing changed\n", rel.c_str()); return false; }
     }
-    if (!IsFile(pkg + L"\\sc-offline.exe") || !IsFile(pkg + L"\\dinput8.dll")) {
-        Out("[!] the release doesn't hold sc-offline.exe and dinput8.dll; nothing changed\n");
+    if (!IsFile(pkg + L"\\sc-offline.exe") || !IsFile(pkg + L"\\xinput9_1_0.dll")) {
+        Out("[!] the release doesn't hold sc-offline.exe and xinput9_1_0.dll; nothing changed\n");
         return false;
     }
     CreateDirectoryW(staged.c_str(), nullptr);
@@ -1010,7 +1010,7 @@ static bool GameRunning();
 static bool SelfTestPasses(const wstring& here, const std::string& tag);
 
 static bool SwapStaged(const wstring& here, const wstring& staged, const std::string& tag) {
-    // D4: never swap files under a running game (it may hold dinput8.dll, and the player would get
+    // D4: never swap files under a running game (it may hold xinput9_1_0.dll, and the player would get
     // a half-updated mod on the next start).
     if (GameRunning()) { Out("[!] %ls is running; close it before updating. Nothing changed\n", kGameExe); return false; }
     Manifest man; std::string why;
@@ -1139,13 +1139,13 @@ static bool SelfTestPasses(const wstring& here, const std::string& tag) {
 }
 
 // --self-test <tag>: what an update runs on the new launcher before keeping it. Checks this exe is
-// the version the manifest promised, that SHA-256 works and that dinput8.dll is beside it. Writes
+// the version the manifest promised, that SHA-256 works and that xinput9_1_0.dll is beside it. Writes
 // nothing, reads no network.
 static int SelfTest(const std::string& tag) {
     const wstring here = ExeDir();
     if (tag != std::string("v") + SCO_VERSION) { std::printf("self-test: this is %s, expected %s\n", SCO_VERSION, tag.c_str()); return 2; }
     if (Sha256("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") { std::printf("self-test: SHA-256 broken\n"); return 3; }
-    if (!IsFile(here + L"\\dinput8.dll")) { std::printf("self-test: no dinput8.dll beside sc-offline.exe\n"); return 4; }
+    if (!IsFile(here + L"\\xinput9_1_0.dll")) { std::printf("self-test: no xinput9_1_0.dll beside sc-offline.exe\n"); return 4; }
     std::printf("self-test: sc-offline %s ok\n", SCO_VERSION);
     return 0;
 }
@@ -1660,7 +1660,7 @@ static wstring ParentDir(const wstring& p) {
 }
 
 
-// The original author's prebuilt dinput8.dll (once at the repository root, removed in 0.3.0).
+// The original author's prebuilt xinput9_1_0.dll (once at the repository root, removed in 0.3.0).
 // Still recognized so status/uninstall can identify and remove an old install.
 static const char* kPrebuiltSha256 = "57e0e5ed2151acc1020fd2ee300944842385f84bb66e216b5ebecb1ee57c10c9";
 
@@ -1711,7 +1711,7 @@ static DllInfo Identify(const wstring& path) {
 struct GamePaths {
     wstring bin, dll, dllBackup, marker, userDir, xml, xmlBackup;
     explicit GamePaths(const wstring& bin64) : bin(bin64) {
-        dll = bin + L"\\dinput8.dll";
+        dll = bin + L"\\xinput9_1_0.dll";
         dllBackup = dll + L".sc-offline-backup";
         marker = bin + L"\\sc-offline.installed";
         userDir = ParentDir(bin) + L"\\user\\client\\0";
@@ -1733,7 +1733,7 @@ static bool Step(bool dry, const char* fmt, ...) {
 // Copies the mod in, backing up what it replaces, and writes the marker. 0 ok, 2 failed.
 // After a crash the marker is still there: the backups were made then, so they are kept as they are.
 static int PutMod(const wstring& here, const GamePaths& g, const char* mode, bool dry) {
-    const wstring dllSrc = here + L"\\dinput8.dll";
+    const wstring dllSrc = here + L"\\xinput9_1_0.dll";
     const wstring xmlSrc = here + L"\\data\\OfflineDB\\default_1.xml";
     std::string prev;
     const bool leftover = ReadAll(g.marker, prev);
@@ -1767,14 +1767,14 @@ static int PutMod(const wstring& here, const GamePaths& g, const char* mode, boo
         if (IsFile(g.dllBackup))
             return Out("[!] %ls belongs to another mod and %ls already exists; move one of them away first\n",
                        g.dll.c_str(), g.dllBackup.c_str()), 2;
-        if (Step(dry, "set aside the other mod's dinput8.dll as %ls", g.dllBackup.c_str()) &&
+        if (Step(dry, "set aside the other mod's xinput9_1_0.dll as %ls", g.dllBackup.c_str()) &&
             !MoveFileExW(g.dll.c_str(), g.dllBackup.c_str(), 0)) {
             Out("[!] couldn't rename %ls (error %lu)\n", g.dll.c_str(), GetLastError());
             return 2;
         }
     }
-    if (Step(dry, "copy dinput8.dll to %ls", g.dll.c_str()) && !CopyFileW(dllSrc.c_str(), g.dll.c_str(), FALSE)) {
-        Out("[!] couldn't copy dinput8.dll to %ls (error %lu)\n", g.dll.c_str(), GetLastError());
+    if (Step(dry, "copy xinput9_1_0.dll to %ls", g.dll.c_str()) && !CopyFileW(dllSrc.c_str(), g.dll.c_str(), FALSE)) {
+        Out("[!] couldn't copy xinput9_1_0.dll to %ls (error %lu)\n", g.dll.c_str(), GetLastError());
         return 2;
     }
 
@@ -1791,7 +1791,7 @@ static int PutMod(const wstring& here, const GamePaths& g, const char* mode, boo
     return 0;
 }
 
-// Takes the mod out and puts back what PutMod replaced. 0 ok, 3 dinput8.dll couldn't be removed.
+// Takes the mod out and puts back what PutMod replaced. 0 ok, 3 xinput9_1_0.dll couldn't be removed.
 static int TakeMod(const GamePaths& g, bool dry) {
     std::string marker;
     const bool haveMarker = ReadAll(g.marker, marker);
@@ -1813,7 +1813,7 @@ static int TakeMod(const GamePaths& g, bool dry) {
         }
     }
     if (rc == 0 && IsFile(g.dllBackup) && (dry || !IsFile(g.dll)) &&
-        Step(dry, "put the other mod's dinput8.dll back") && !MoveFileExW(g.dllBackup.c_str(), g.dll.c_str(), 0))
+        Step(dry, "put the other mod's xinput9_1_0.dll back") && !MoveFileExW(g.dllBackup.c_str(), g.dll.c_str(), 0))
         Out("[!] couldn't restore %ls (error %lu)\n", g.dllBackup.c_str(), GetLastError());
 
     if (IsFile(g.xmlBackup) && (xmlState == "backup" || !haveMarker)) {
@@ -2417,8 +2417,8 @@ struct CheckResult { bool eacActive = false, pcLeftover = false; std::string gam
 static CheckResult SelfChecks(const wstring& here, const Config& cfg, const GamePaths& g) {
     CheckResult r;
     // 1. The DLL this launcher would copy in.
-    const DllInfo mod = Identify(here + L"\\dinput8.dll");
-    if (!mod.present) Out("Mod DLL:  missing (dinput8.dll next to sc-offline.exe)\n");
+    const DllInfo mod = Identify(here + L"\\xinput9_1_0.dll");
+    if (!mod.present) Out("Mod DLL:  missing (xinput9_1_0.dll next to sc-offline.exe)\n");
     else {
         Out("Mod DLL:  %s\n          sha256 %s\n", mod.what.c_str(), mod.sha.c_str());
         if (mod.sha == kPrebuiltSha256 && _wcsicmp(cfg.bootMap.c_str(), L"PU"))
@@ -2441,11 +2441,11 @@ static CheckResult SelfChecks(const wstring& here, const Config& cfg, const Game
     std::string marker;
     const bool haveMarker = ReadAll(g.marker, marker);
     const DllInfo inGame = Identify(g.dll);
-    if (!inGame.present) Out("Installed: no (Bin64 has no dinput8.dll)\n");
+    if (!inGame.present) Out("Installed: no (Bin64 has no xinput9_1_0.dll)\n");
     else if (haveMarker || inGame.ours)
         Out("Installed: yes, %s%s%s\n", inGame.what.c_str(), haveMarker ? ", since " : "",
             haveMarker ? Field(marker, "time").c_str() : "");
-    else Out("Installed: no; Bin64 has another mod's dinput8.dll (it is set aside while you play)\n");
+    else Out("Installed: no; Bin64 has another mod's xinput9_1_0.dll (it is set aside while you play)\n");
     if ((haveMarker || inGame.ours) && inGame.present && !GameRunning())
         Out("[!] the mod is still in the game folder (a crash, or `install`).\n"
             "    Run `sc-offline.exe uninstall` before going online.\n");
@@ -2482,7 +2482,7 @@ static CheckResult SelfChecks(const wstring& here, const Config& cfg, const Game
     if (OnWine()) {
         wchar_t ov[512];
         const DWORD n = GetEnvironmentVariableW(L"WINEDLLOVERRIDES", ov, ARRAYSIZE(ov));
-        Out("Wine:     yes, WINEDLLOVERRIDES=%ls\n", n && n < ARRAYSIZE(ov) ? ov : L"(not set - dinput8 needs n,b; use sc-offline.sh)");
+        Out("Wine:     yes, WINEDLLOVERRIDES=%ls\n", n && n < ARRAYSIZE(ov) ? ov : L"(not set - xinput9_1_0 needs n,b; use sc-offline.sh)");
     }
     return r;
 }
@@ -4414,8 +4414,8 @@ int wmain(int argc, wchar_t** argv) {
         if (running) return FailCode(kExitRunning, "%ls is running. Close it first.", kGameExe);
         if (dry) return (TakeMod(g, true) | UndoPcChanges(true)) ? kExitError : kExitOk;
     } else {
-        if (!IsFile(here + L"\\dinput8.dll"))
-            return Fail("dinput8.dll is missing next to sc-offline.exe.\n    Extract the whole zip into one folder and run this from there.");
+        if (!IsFile(here + L"\\xinput9_1_0.dll"))
+            return Fail("xinput9_1_0.dll is missing next to sc-offline.exe.\n    Extract the whole zip into one folder and run this from there.");
         if (running) return FailCode(kExitRunning, "%ls is already running. Close it first.", kGameExe);
         if (checks.pcLeftover && !dry && command == L"play") {
             if (AskYes("Undo them now and stop, instead of playing?")) { Out("[i] undoing them (same as `sc-offline.exe uninstall`)\n"); command = L"uninstall"; }
@@ -4513,6 +4513,9 @@ int wmain(int argc, wchar_t** argv) {
         if (!checks.gameBuild.empty()) WriteAll(data + L"\\game-build.txt", checks.gameBuild + "\n");
         Out("\nPlaying. When the game closes, the mod is removed from Bin64.\n");
         WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD gameExit = 0;
+        if (GetExitCodeProcess(pi.hProcess, &gameExit) && gameExit != 0)
+            Out("Game:     exited with code 0x%08lX (%lu)\n", gameExit, gameExit);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         while (GameRunning()) Sleep(2000);   // the game can hand over to a second StarCitizen.exe
         // Take the mod out and undo the PC changes now, before any question below: a question
