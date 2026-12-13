@@ -351,11 +351,19 @@ static bool PrepareRetrieveVehicle(uint8_t*) {
     return true;
 }
 
+// PTU 5.0: ClientPlayerInfo +0x8 is a CEntityHandle, not a 64-bit EntityId (see sco-core reads.cpp).
+// RequestShipFromAtc hands this value to RequestTakingOff, which expects the player's GEID (4.x
+// semantics), so read the id through the player entity's CEntity::GetId (vtable +0x08) instead.
 static uint64_t LocalPlayerId() {
-    const uintptr_t mgr = *g_tp.clientMgr;
-    const uintptr_t sub = mgr ? Rd<uintptr_t>(mgr + 0xF0) : 0;
-    const uintptr_t info = sub ? VCall<uintptr_t>(sub, 0x2E8) : 0;
-    return info ? Rd<uint64_t>(info + 8) : 0;
+    uintptr_t actor = 0, entity = 0;
+    if (!GetLocalPlayer(actor, entity)) return 0;
+    __try {
+        uint64_t eid = 0;
+        const uint64_t* p = VCall<const uint64_t*>(entity, 0x08, &eid);
+        return p ? *p : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
 static void FindClassGuids(uintptr_t registry, const uintptr_t* classes) {

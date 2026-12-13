@@ -125,8 +125,28 @@ static void ModuleOf(const void* addr, char* name, size_t n, uintptr_t& base) {
 }
 
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
-    static volatile LONG once = 0;
-    if (ep && ep->ExceptionRecord && InterlockedExchange(&once, 1) == 0) {
+    // Log each unique (code, address) once, up to a cap, so a repeated benign/caught
+    // exception (e.g. the ATC probe AV) can't consume a one-shot flag and hide a later
+    // fatal crash.
+    static const int kMaxUnique = 128;
+    struct Slot { LONG claimed; DWORD code; uintptr_t addr; };
+    static Slot seen[kMaxUnique];
+    bool logIt = false;
+    if (ep && ep->ExceptionRecord) {
+        const EXCEPTION_RECORD* r0 = ep->ExceptionRecord;
+        const uintptr_t at0 = reinterpret_cast<uintptr_t>(r0->ExceptionAddress);
+        const DWORD code0 = r0->ExceptionCode;
+        for (int i = 0; i < kMaxUnique; ++i) {
+            if (InterlockedCompareExchange(&seen[i].claimed, 1, 0) == 0) {
+                seen[i].code = code0;
+                seen[i].addr = at0;
+                logIt = true;
+                break;
+            }
+            if (seen[i].code == code0 && seen[i].addr == at0) break; // already logged
+        }
+    }
+    if (logIt) {
         const EXCEPTION_RECORD* r = ep->ExceptionRecord;
         char mod[MAX_PATH]; uintptr_t base;
         ModuleOf(r->ExceptionAddress, mod, sizeof(mod), base);

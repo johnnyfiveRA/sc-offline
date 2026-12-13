@@ -113,6 +113,7 @@ using SetDeliveredFn    = void(__fastcall*)(uintptr_t provider, void* out, const
                                          const void* extra);
 using SetRetrievedFn    = void(__fastcall*)(uintptr_t provider, const uint64_t* vehicle, const void* urn, uint32_t location);
 using SetSpawnedFn      = void(__fastcall*)(uintptr_t provider, const uint64_t* vehicle, uint64_t landingArea, uint64_t landingAtc);
+using SetStoredFn       = void(__fastcall*)(uintptr_t provider, const uint64_t* vehicle, uint32_t unused, const void* inv24, uint64_t vehicleId);
 using DeliverFn         = uintptr_t(__fastcall*)(uintptr_t kiosk, uintptr_t context, const void* requestId, const uint8_t* urn);
 using FindCallerFn      = uintptr_t(__fastcall*)(uintptr_t game, const uint64_t* id);
 using RequestVehicleFn  = uintptr_t(__fastcall*)(uintptr_t kiosk, uintptr_t a2, uintptr_t a3, uintptr_t a4);
@@ -130,6 +131,7 @@ using PlatformSpawnFn   = void(__fastcall*)(uintptr_t self, uint64_t requester, 
                                           uint64_t trackedByPlayer);
 using LiftRequestFn     = void(__fastcall*)(uintptr_t self, uint64_t manager);
 using LiftHandlerFn     = void(__fastcall*)(uintptr_t component, uintptr_t event, uintptr_t a3, uintptr_t a4);
+using VehicleOwnerFn    = void(__fastcall*)(uintptr_t atc, uint64_t* outOwner, uint64_t vehicleHandle);
 
 OpenFn           g_openOrig = nullptr;
 FetchFn          g_fetchOrig = nullptr;
@@ -137,11 +139,15 @@ SetDataListFn    g_setDataListOrig = nullptr;
 SetDeliveredFn   g_setDelivered = nullptr;
 SetRetrievedFn   g_setRetrieved = nullptr;
 SetSpawnedFn     g_setSpawned = nullptr;
+SetStoredFn      g_setStored = nullptr;
 DeliverFn        g_deliverOrig = nullptr;
 DeliverFn        g_deliver2Orig = nullptr;
 FindCallerFn     g_findCallerOrig = nullptr;
 RequestVehicleFn g_requestVehicleOrig = nullptr;
 StoreVehicleFn   g_storeVehicle = nullptr;
+VehicleOwnerFn   g_vehicleOwnerOrig = nullptr;
+// PTU 5.0 StoreVehicle owner-query override (Hook_VehicleOwner): set only around CallStoreVehicle.
+thread_local uint64_t t_storeOwnerOverride = 0;
 GetAtcFn         g_getAtc = nullptr;
 AtcProcessFn     g_atcProcessOrig = nullptr;
 QueueSpawnFn     g_queueSpawnOrig = nullptr;
@@ -288,12 +294,24 @@ bool PersonalInventory(uint64_t player, uint32_t location, uint64_t inventory[3]
     }
 }
 
+// PTU 5.0: StoreVehicle queries the vehicle's owner through this (atc, &outOwner, handle) and aborts
+// with "ATC_StoreVehicle_NoOwnerInventory" when the answer is 0 -- delivery spawns are unowned ("by
+// player 0"). The original always writes *outOwner (0 on failure, verified at 0x145A30E93), so while
+// a CallStoreVehicle is in flight on this thread we substitute the player as the owner.
+void __fastcall Hook_VehicleOwner(uintptr_t atc, uint64_t* outOwner, uint64_t vehicleHandle) {
+    g_vehicleOwnerOrig(atc, outOwner, vehicleHandle);
+    if (t_storeOwnerOverride && outOwner && !*outOwner) *outOwner = t_storeOwnerOverride;
+}
+
 const char* CallStoreVehicle(uintptr_t atc, uint64_t vehicle, uint64_t player, uint32_t location, const uint64_t inventory[3]) {
     __try {
         alignas(16) uint64_t inv[3] = { inventory[0], inventory[1], inventory[2] };
+        t_storeOwnerOverride = player;
         g_storeVehicle(atc, vehicle, player, location, inv, 0);
+        t_storeOwnerOverride = 0;
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t_storeOwnerOverride = 0;
         return "fault in the ATC's StoreVehicle";
     }
 }
@@ -394,6 +412,13 @@ bool MarkStored(uintptr_t provider, const StoredView& s) {
         alignas(16) uint64_t inventory[3] = { s.inventory[0], s.inventory[1], s.inventory[2] };
         uint64_t added[3] = {}, extra[3] = {};   // empty std::vectors; `added` is left to leak (doc 5.4)
         g_setDelivered(provider, added, urn, inventory, s.vehicle, extra);
+        // Mark the entry stored so the terminal leaves "En Route" for "Stored". set_stored
+        // (SetVehicleStoredInformations) searches the provider list by entry[0], so point the
+        // entry at the stored vehicle first, then pass the vehicle id (search key + new entry[0])
+        // and the 24-byte stow context (inventory).
+        *reinterpret_cast<uint64_t*>(entry) = s.vehicle;
+        uint64_t vehicle = s.vehicle;
+        g_setStored(provider, &vehicle, 0, inventory, s.vehicle);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1154,17 +1179,27 @@ void RunTerminalRefreshes(DWORD now) {
     if (f.provider && !SafeFetch(f)) Log("[asop] terminal refresh: the last terminal's list is gone (open it again)");
 }
 
-// The claim request of the terminal waits 120 s for an answer that never comes (rc5).
+// The claim request of the terminal waits for an answer that never comes offline, and only clears
+// when the request times out. PTU 5.0's SInsuranceComponentConfig carries two request-timeout
+// fields: the one that gates Deliver -> retrievable is at +0x48 (default 120 s - the pre-PTU-5.0
+// kInsuranceTimeout), and a second timeout at +0x70 (default 60 s). The old code only shortened
+// +0x70, so the pending claim still waited the full 120 s. Shorten both.
 void ShortenClaimTimeout() {
     static bool logged = false;
     __try {
         const uintptr_t config = *g_insuranceConfig;
         if (!config) return;
-        int32_t& timeout = *reinterpret_cast<int32_t*>(config + asop::kInsuranceTimeout);
-        if (timeout == kClaimTimeoutSeconds) return;
-        const int32_t was = timeout;
-        timeout = kClaimTimeoutSeconds;
-        if (!logged) { logged = true; Log("[asop] insurance request timeout %d s -> %d s (rc5)", was, kClaimTimeoutSeconds); }
+        int32_t& request = *reinterpret_cast<int32_t*>(config + asop::kInsuranceRequestTimeout);  // +0x48, default 120
+        int32_t& second  = *reinterpret_cast<int32_t*>(config + asop::kInsuranceTimeout);          // +0x70, default 60
+        if (request == kClaimTimeoutSeconds && second == kClaimTimeoutSeconds) return;
+        const int32_t wasRequest = request, wasSecond = second;
+        if (request != kClaimTimeoutSeconds) request = kClaimTimeoutSeconds;
+        if (second != kClaimTimeoutSeconds) second = kClaimTimeoutSeconds;
+        if (!logged) {
+            logged = true;
+            Log("[asop] insurance request timeout +0x48 %d s -> %d s, +0x70 %d s -> %d s (rc5)",
+                wasRequest, kClaimTimeoutSeconds, wasSecond, kClaimTimeoutSeconds);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (!logged) { logged = true; Log("[asop] fault while shortening the claim timeout"); }
     }
@@ -1534,6 +1569,7 @@ void ResolveFleetApi() {
     g_setDelivered    = reinterpret_cast<SetDeliveredFn>(sco::Sig("asop.set_delivered_or_claimed"));
     g_setRetrieved    = reinterpret_cast<SetRetrievedFn>(sco::Sig("asop.set_retrieved"));
     g_setSpawned      = reinterpret_cast<SetSpawnedFn>(sco::Sig("asop.set_spawned"));
+    g_setStored       = reinterpret_cast<SetStoredFn>(sco::Sig("asop.set_stored"));
     g_storeVehicle    = reinterpret_cast<StoreVehicleFn>(sco::Sig("atc.store_vehicle"));
     g_getAtc          = reinterpret_cast<GetAtcFn>(sco::Sig("atc.get_component"));
     g_requestCancel   = reinterpret_cast<RequestCancelFn>(sco::Sig("atc.request_cancel"));
@@ -1556,8 +1592,15 @@ void ResolveFleetApi() {
         InstallFeature(kList, fetchOk && EnsureHook("asop.set_vehicle_data_list", 5, reinterpret_cast<void*>(&Hook_SetDataList),
                                                     reinterpret_cast<void**>(&g_setDataListOrig)));
     if (On(kClaim)) InstallFeature(kClaim, fetchOk);
+    // PTU 5.0 store owner-query override: Deliver, Store and the retrieve re-store all go through
+    // CallStoreVehicle, so one hook serves all three (see Hook_VehicleOwner).
+    bool ownerHookOk = true;
+    if (On(kDeliver) || On(kStore) || On(kRetrieve))
+        ownerHookOk = sco::SigReady("atc.vehicle_owner")
+                   && EnsureHook("atc.vehicle_owner", 5, reinterpret_cast<void*>(&Hook_VehicleOwner),
+                                 reinterpret_cast<void**>(&g_vehicleOwnerOrig));
     if (On(kDeliver))
-        InstallFeature(kDeliver, EnsureHook("asop.rm_request_deliver", 5, reinterpret_cast<void*>(&Hook_Deliver), reinterpret_cast<void**>(&g_deliverOrig))
+        InstallFeature(kDeliver, ownerHookOk && EnsureHook("asop.rm_request_deliver", 5, reinterpret_cast<void*>(&Hook_Deliver), reinterpret_cast<void**>(&g_deliverOrig))
                                  && EnsureHook("asop.rm_request_deliver_2", 5, reinterpret_cast<void*>(&Hook_Deliver2),
                                                reinterpret_cast<void**>(&g_deliver2Orig)));
     // The lift's component is learned from its close handler: the lift, Retrieve and Store use it.
@@ -1568,7 +1611,7 @@ void ResolveFleetApi() {
                                    reinterpret_cast<void**>(&g_liftHandlerOrig));
     if (On(kLift)) InstallFeature(kLift, liftHandlerOk);
     if (On(kStore))
-        InstallFeature(kStore, liftHandlerOk && EnsureHook("atc.store_token_lambda", 6, reinterpret_cast<void*>(&Hook_StoreToken),
+        InstallFeature(kStore, liftHandlerOk && ownerHookOk && EnsureHook("atc.store_token_lambda", 6, reinterpret_cast<void*>(&Hook_StoreToken),
                                                            reinterpret_cast<void**>(&g_storeTokenOrig)));
     if (On(kRetrieve) && !On(kLift)) Off(kRetrieve, "needs the hangar ship lift, which isn't installed");
     if (On(kRetrieve))
