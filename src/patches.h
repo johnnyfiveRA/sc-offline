@@ -5,6 +5,7 @@ extern const uint8_t* g_isOnlineFlag;
 
 bool ApplyOfflinePatches();
 void LogOfflinePatches();
+void TickOfflineSpawnDiag(DWORD now);
 // Sets capability `name` (sco/game/offline.h, or features' offline.or_loop_bound) from its rows
 // with sco::caps::SetFromSignatures; true when it is ready.
 bool OfflineCapReady(const char* name);

@@ -43,9 +43,9 @@ static bool PositionLooksValid(const double p[3]) {
 bool GetLocalPlayer(uintptr_t& actor, uintptr_t& entity) {
     const uintptr_t mgr = *g_tp.clientMgr;
     if (!mgr) return false;
-    const uintptr_t sub = Rd<uintptr_t>(mgr + 0xE0);
+    const uintptr_t sub = Rd<uintptr_t>(mgr + 0xF0);
     if (!sub) return false;
-    const uintptr_t info = VCall<uintptr_t>(sub, 0x2E0);
+    const uintptr_t info = VCall<uintptr_t>(sub, 0x2E8);
     if (!info) return false;
     uint64_t handle = 0;
     reinterpret_cast<void(__fastcall*)(uint64_t*, uint64_t)>(g_tp.handleFromId)(&handle, Rd<uint64_t>(info + 8));
@@ -58,11 +58,11 @@ bool GetLocalPlayer(uintptr_t& actor, uintptr_t& entity) {
 }
 
 uintptr_t ZoneParent(uintptr_t zone) { return VCall<uintptr_t>(zone, 0x08); }
-const char* ZoneName(uintptr_t zone) { return VCall<const char*>(zone, 0x218); }
+const char* ZoneName(uintptr_t zone) { return VCall<const char*>(zone, 0x238); }
 
 uint64_t ZoneId(uintptr_t zone) {
     uint8_t tmp[16] = {};
-    const uint64_t* id = VCall<const uint64_t*>(zone, 0x58, tmp);
+    const uint64_t* id = VCall<const uint64_t*>(zone, 0x60, tmp);
     return id ? *id : 0;
 }
 
@@ -70,7 +70,7 @@ uintptr_t ZoneFromId(uint64_t zoneId) {
     const uintptr_t es = *g_tp.entitySystem;
     if (!es || !zoneId) return 0;
     const uintptr_t ent = VCall<uintptr_t>(es, 0x120, zoneId);
-    return ent ? VCall<uintptr_t>(ent, 0x6E0) : 0;
+    return ent ? VCall<uintptr_t>(ent, 0x6F0) : 0;
 }
 
 void Vec3Out(uintptr_t obj, size_t off, double out[3]) {
@@ -81,7 +81,7 @@ void Vec3Out(uintptr_t obj, size_t off, double out[3]) {
 
 void LocalToWorld(uintptr_t zone, const double local[3], double world[3]) {
     double buf[4] = {};
-    const double* r = VCall<const double*>(zone, 0x198, buf, local);
+    const double* r = VCall<const double*>(zone, 0x1B0, buf, local);
     world[0] = r[0]; world[1] = r[1]; world[2] = r[2];
 }
 
@@ -136,7 +136,7 @@ static const char* CaptureSpot(Spot& s, double world[3]) {
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return "player not spawned";
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return "not in a zone";
         double local[3];
         Vec3Out(entity, 0x2B8, local);
@@ -162,7 +162,7 @@ static int FindSavedZone(const Spot& s, uintptr_t entity, uintptr_t& zoneOut) {
     uintptr_t chain[kMaxZoneDepth];
     const char* names[kMaxZoneDepth];
     int n = 0;
-    for (uintptr_t z = VCall<uintptr_t>(entity, 0x6B8); z && n < kMaxZoneDepth; z = ZoneParent(z)) {
+    for (uintptr_t z = VCall<uintptr_t>(entity, 0x6C8); z && n < kMaxZoneDepth; z = ZoneParent(z)) {
         chain[n] = z;
         names[n++] = ZoneName(z);
     }
@@ -336,7 +336,7 @@ void CurrentSystemName(char* out, size_t n) {
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return;
-        for (uintptr_t z = VCall<uintptr_t>(entity, 0x6B8); z && !out[0]; z = ZoneParent(z))
+        for (uintptr_t z = VCall<uintptr_t>(entity, 0x6C8); z && !out[0]; z = ZoneParent(z))
             SystemFromZoneName(ZoneName(z), out, n);
     } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
 }
@@ -346,7 +346,7 @@ void CurrentSystemZoneName(char* out, size_t n) {
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return;
-        if (const uintptr_t sys = SystemZoneOf(VCall<uintptr_t>(entity, 0x6B8)))
+        if (const uintptr_t sys = SystemZoneOf(VCall<uintptr_t>(entity, 0x6C8)))
             if (const char* name = ZoneName(sys)) strncpy_s(out, n, name, _TRUNCATE);
     } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; }
 }

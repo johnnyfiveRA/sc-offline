@@ -58,7 +58,7 @@ using CopyMapFn = void*(__fastcall*)(void* dst, const void* src);
 static CopyMapFn       g_copyPropertyMap = nullptr;
 static DWORD           g_mainThread = 0;
 
-constexpr size_t kContractMap = 0x9F0;
+constexpr size_t kContractMap = 0xA18;
 
 // Every game address here is one of sco-core's contracts.* rows (sco/game/contracts.h; the
 // reputation checks are features.h's contracts.reputation), resolved by the host before
@@ -726,7 +726,7 @@ static bool TargetOf(const Running& r, double world[3], uintptr_t& zone) {
     const uintptr_t e = EntityById(drop ? r.dropoff : r.target);
     if (!e) return false;
     Vec3Out(e, 0x318, world);
-    zone = VCall<uintptr_t>(e, 0x6B8);
+    zone = VCall<uintptr_t>(e, 0x6C8);
     return zone != 0;
 }
 
@@ -940,7 +940,7 @@ static void StartContract(uintptr_t module, Plan& plan) {
     r.ground = -1;
     uintptr_t actor = 0, player = 0;
     if (GetLocalPlayer(actor, player)) {
-        const uintptr_t zone = VCall<uintptr_t>(player, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(player, 0x6C8);
         r.homeZone = zone ? ZoneId(zone) : 0;
         Vec3Out(player, 0x2B8, r.home);
         if (g_addActivePlayer) g_addActivePlayer(me, LocalPlayerEntityId(), true);
@@ -949,7 +949,7 @@ static void StartContract(uintptr_t module, Plan& plan) {
     double at[3] = {}, you[3] = {};
     if (const uintptr_t t = EntityById(r.target)) Vec3Out(t, 0x318, at);
     if (player) Vec3Out(player, 0x318, you);
-    const uintptr_t tz = EntityById(r.target) ? VCall<uintptr_t>(EntityById(r.target), 0x6B8) : 0;
+    const uintptr_t tz = EntityById(r.target) ? VCall<uintptr_t>(EntityById(r.target), 0x6C8) : 0;
     Log("[contracts] '%s': %s contract, location %.1f km away in zone '%s'%s", r.contract, r.flow->name, Distance(at, you) / 1000.0,
         tz ? ZoneName(tz) : "?", r.flow->steps[1].act == Act::Deliver ? (r.dropoff ? ", drop-off at another site" : ", drop-off back here") : "");
     StartStep(r, GetTickCount());
@@ -1050,7 +1050,7 @@ static int TestCommand() {
          : !_stricmp(word, "drop") ? 4 : !_stricmp(word, "clear") ? 5 : 0;
 }
 
-constexpr size_t kWalletUec = 0xC8;
+constexpr size_t kWalletUec = 0xD8;
 static int64_t g_walletSaved = -1;
 
 static bool WalletPath(char path[MAX_PATH]) { return ModLogSibling(path, MAX_PATH, "wallet.txt"); }
@@ -1865,13 +1865,13 @@ static void UpdateRunning(DWORD now) {
     else if (command == 2 && newest) { Log("[contracts] test: completing '%s'", newest->contract); Finish(*newest); }
     else if (command == 3 && newest && live) {
         const int before = newest->npcCount;
-        const int n = SpawnGroundHostiles(*newest, VCall<uintptr_t>(player, 0x6B8), you);
+        const int n = SpawnGroundHostiles(*newest, VCall<uintptr_t>(player, 0x6C8), you);
         Log("[contracts] test: %d ground hostile(s) around you for '%s'", n - before, newest->contract);
     } else if (command == 4 && live) {
         Running* c = nullptr;
         for (int i = 0; i < g_runningCount; ++i)
             if (g_running[i].step >= 0 && g_running[i].step != kDone && g_running[i].flow->steps[1].act == Act::Fight) c = &g_running[i];
-        const uintptr_t zone = VCall<uintptr_t>(player, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(player, 0x6C8);
         const uintptr_t planet = PlanetZoneOf(zone);
         double up[3], high[3];
         if (c && planet && UpAt(planet, you, up)) {
@@ -2199,12 +2199,34 @@ static uintptr_t NextNode(uintptr_t n) {
     return p;
 }
 
+static bool ReadableContractRange(uintptr_t addr, size_t len) {
+    if (!len) return true;
+    if (addr < 0x10000 || addr > 0x00007FFFFFFFFFFFull || addr + len < addr || addr + len > 0x0000800000000000ull)
+        return false;
+    uintptr_t cur = addr;
+    const uintptr_t end = addr + len;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        constexpr DWORD kReadMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if ((mbi.Protect & kReadMask) == 0) return false;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        cur = regionEnd;
+    }
+    return true;
+}
+
 static int ReadDefinitions() {
     const uintptr_t gen = Generator();
-    const uintptr_t head = gen ? Rd<uintptr_t>(gen + kContractMap) : 0;
-    if (!head || Rd<uint8_t>(head + 0x19) != 1) { Log("[contracts] no contract generator"); return 0; }
+    const uintptr_t head = gen && ReadableContractRange(gen + kContractMap, sizeof(uintptr_t))
+                         ? Rd<uintptr_t>(gen + kContractMap) : 0;
+    if (!ReadableContractRange(head, 0x20) || Rd<uint8_t>(head + 0x19) != 1) { Log("[contracts] no contract generator"); return 0; }
     int n = 0;
     for (uintptr_t node = Rd<uintptr_t>(head); node != head && n < kMaxDefs; node = NextNode(node)) {
+        if (!ReadableContractRange(node, 0x90)) break;
         Def& d = g_defs[n++];
         memcpy(d.id, reinterpret_cast<const void*>(node + 0x20), 16);
         memcpy(d.generator, reinterpret_cast<const void*>(node + 0x70), 16);

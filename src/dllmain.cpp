@@ -595,6 +595,7 @@ static void OnMainThreadTick() {
     if (g_tp.ok) RunLegacyTicks(now);
     // Opt-in test probe (registry_probe = 1); a no-op unless the launcher set the switch.
     ProcessRegistryProbe();
+    TickOfflineSpawnDiag(now);
 #endif
 }
 
@@ -634,7 +635,7 @@ static void RunMainThreadService() {
     Log("[app] crash line: installed (a crash writes its module and offset here as [crash] lines)");
     g_msgHook = SetWindowsHookExW(WH_GETMESSAGE, GetMsgProc, nullptr, GetWindowThreadProcessId(hwnd, nullptr));
     if (!g_msgHook) { Log("[app] could not hook the game's message loop (%lu); hotkeys, menu and plugins disabled", GetLastError()); return; }
-    if (SpawnerReady()) Menu_Start(hwnd);
+    Menu_Start(hwnd);
 #ifdef SCO_OFFLINE_G1_HOST
     for (;;) {
         const auto phase = sco::game::host::Status().phase;

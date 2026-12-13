@@ -65,16 +65,41 @@ static uintptr_t __fastcall OnActionHook(uintptr_t handler, int action, int mode
     return g_onActionOrig(handler, kEnableHold, kPress, 1.0f, functor);
 }
 
+static bool ReadableRange(uintptr_t addr, size_t len) {
+    if (!len) return true;
+    if (addr < 0x10000 || addr > 0x00007FFFFFFFFFFFull || addr + len < addr || addr + len > 0x0000800000000000ull)
+        return false;
+    uintptr_t cur = addr;
+    const uintptr_t end = addr + len;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        constexpr DWORD kReadMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if ((mbi.Protect & kReadMask) == 0) return false;
+        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        cur = regionEnd;
+    }
+    return true;
+}
+
 static void __fastcall StartUseHook(uintptr_t usable, uintptr_t user) {
     g_startUseOrig(usable, user);
-    const uintptr_t drive = usable - 0x1C0;
+    if (usable < 0x1F0) return;
+    const uintptr_t drive = usable - 0x1F0;
+    if (!ReadableRange(drive, 0xD60)) return;
     __try {
-        if (!Rd<uint8_t>(drive + 0xB60)) return;
+        if (!Rd<uint8_t>(drive + 0xBE0)) return;
         g_driveVt = Rd<uintptr_t>(drive);
         g_drive = drive;
-        if (float* disableCharge = reinterpret_cast<float*>(Rd<uintptr_t>(drive + 0x18) + 0xC0); *disableCharge < 1e9f) {
-            Log("[qt] drive data: disableCharge %.1f -> 1e9 (it blocked the drive at any charge)", *disableCharge);
-            *disableCharge = 1e9f;
+        const uintptr_t params = Rd<uintptr_t>(drive + 0x18);
+        if (ReadableRange(params + 0xC0, sizeof(float))) {
+            if (float* disableCharge = reinterpret_cast<float*>(params + 0xC0); *disableCharge < 1e9f) {
+                Log("[qt] drive data: disableCharge %.1f -> 1e9 (it blocked the drive at any charge)", *disableCharge);
+                *disableCharge = 1e9f;
+            }
         }
         Log("[qt] you control a new quantum drive: hold Caps Lock, or B for NAV mode then hold left mouse "
             "(no quantum target = boost, target = travel)");
@@ -105,7 +130,7 @@ static uint8_t __fastcall ChargeHook(uintptr_t drive, float alignment, float dt,
     if (drive != g_drive) return result;
     static DWORD chargingSince = 0, lastLog = 0;
     const DWORD now = GetTickCount();
-    const int32_t state = Rd<int32_t>(drive + 0xC48);
+    const int32_t state = Rd<int32_t>(drive + 0xCF8);
     if (state != 3) chargingSince = 0;
     else if (!chargingSince) chargingSince = now;
     const bool full = state == 4 || state == 5 || (state == 3 && now - chargingSince > 3000);
@@ -116,12 +141,12 @@ static uint8_t __fastcall ChargeHook(uintptr_t drive, float alignment, float dt,
             const float* rate = reinterpret_cast<const float*>(params + 0x560);
             const float curve = g_splineGetY ? g_splineGetY(params + 0x320 + 0x20, 1.0f) : -1.0f;
             Log("[qt] %s: charge %.2f (game: %d), alignment %.2f, blocked %d, rates %.2f/%.2f/%.2f, curve(1) %.2f%s",
-                StateName(state), Rd<float>(drive + 0xCA8), result, alignment, blocked, rate[0], rate[1], rate[2], curve,
+                StateName(state), Rd<float>(drive + 0xD58), result, alignment, blocked, rate[0], rate[1], rate[2], curve,
                 full ? " -> kept full" : "");
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     if (!full) return result;
-    *reinterpret_cast<float*>(drive + 0xCA8) = 1.0f;
+    *reinterpret_cast<float*>(drive + 0xD58) = 1.0f;
     return 3;
 }
 
@@ -138,7 +163,7 @@ static uint32_t SoundId(const char* name) {
 }
 
 static void ShipSound(uint32_t id, bool play) {
-    const uintptr_t handler = Rd<uintptr_t>(g_drive + 0x800);
+    const uintptr_t handler = Rd<uintptr_t>(g_drive + 0x840);
     if (!handler || !id || !g_handleValid || !g_handleValid(reinterpret_cast<const uint64_t*>(handler))) return;
     const uintptr_t audio = Rd<uintptr_t>(handler) & kPtrMask;
     if (play) VCall<uint8_t>(audio, 0x700, id, 1u, 0u);
@@ -177,8 +202,8 @@ static void WarmUpEffects(DWORD now) {
     if (!g_sendEffectTag || !g_tp.entitySystem || !*g_tp.entitySystem || g_warmedDrive == g_drive) return;
     if (!g_warmUpSince) g_warmUpSince = now;
     __try {
-        const uintptr_t handler = Rd<uintptr_t>(g_drive + 0x7F0);
-        if (Rd<int32_t>(g_drive + 0xC48) != 0 || !handler || !(Rd<uint64_t>(handler) & kPtrMask)
+        const uintptr_t handler = Rd<uintptr_t>(g_drive + 0x830);
+        if (Rd<int32_t>(g_drive + 0xCF8) != 0 || !handler || !(Rd<uint64_t>(handler) & kPtrMask)
             || !g_handleValid || !g_handleValid(reinterpret_cast<const uint64_t*>(handler + 8))) {
             if (now - g_warmUpSince > 15000) {
                 g_warmedDrive = g_drive;
@@ -229,13 +254,13 @@ void ProcessQuantum() {
     }
     struct { int32_t state, reason; uint8_t powered, travelBlocked, boostBlocked, input; } now{};
     __try {
-        if (Rd<uintptr_t>(g_drive) != g_driveVt) { g_drive = 0; return; }
-        now.state = Rd<int32_t>(g_drive + 0xC48);
-        now.reason = Rd<int32_t>(g_drive + 0xC3C);
-        now.powered = Rd<uint8_t>(g_drive + 0xC68);
-        now.travelBlocked = Rd<uint8_t>(g_drive + 0xC69);
-        now.boostBlocked = Rd<uint8_t>(g_drive + 0xC6A);
-        now.input = Rd<uint8_t>(g_drive + 0xBB0);
+        if (!ReadableRange(g_drive, 0xD60) || Rd<uintptr_t>(g_drive) != g_driveVt) { g_drive = 0; return; }
+        now.state = Rd<int32_t>(g_drive + 0xCF8);
+        now.reason = Rd<int32_t>(g_drive + 0xCEC);
+        now.powered = Rd<uint8_t>(g_drive + 0xD18);
+        now.travelBlocked = Rd<uint8_t>(g_drive + 0xD19);
+        now.boostBlocked = Rd<uint8_t>(g_drive + 0xD1A);
+        now.input = Rd<uint8_t>(g_drive + 0xC50);
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_drive = 0; return; }
     UpdateBoostSounds(now.state);
     WarmUpEffects(GetTickCount());

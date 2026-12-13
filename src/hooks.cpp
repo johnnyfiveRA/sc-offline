@@ -353,13 +353,13 @@ static bool PrepareRetrieveVehicle(uint8_t*) {
 
 static uint64_t LocalPlayerId() {
     const uintptr_t mgr = *g_tp.clientMgr;
-    const uintptr_t sub = mgr ? Rd<uintptr_t>(mgr + 0xE0) : 0;
-    const uintptr_t info = sub ? VCall<uintptr_t>(sub, 0x2E0) : 0;
+    const uintptr_t sub = mgr ? Rd<uintptr_t>(mgr + 0xF0) : 0;
+    const uintptr_t info = sub ? VCall<uintptr_t>(sub, 0x2E8) : 0;
     return info ? Rd<uint64_t>(info + 8) : 0;
 }
 
 static void FindClassGuids(uintptr_t registry, const uintptr_t* classes) {
-    const uintptr_t head = Rd<uintptr_t>(registry + 0x48);
+    const uintptr_t head = Rd<uintptr_t>(registry + 0x58);
     uintptr_t stack[256];
     int sp = 0;
     const uintptr_t root = Rd<uintptr_t>(head + 0x08);

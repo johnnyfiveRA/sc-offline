@@ -99,7 +99,7 @@ static double CastInZone(uintptr_t zone, const double from[3], const double to[3
     const double len = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
     if (len < 0.01) return -1;
     uintptr_t ref = 0;
-    const uintptr_t* grid = VCall<const uintptr_t*>(zone, 0x30, &ref);
+    const uintptr_t* grid = VCall<const uintptr_t*>(zone, 0x48, &ref);
     alignas(16) uint8_t rp[0xA8] = {};
     alignas(16) uint8_t hits[0x60 * 2] = {};
     memcpy(rp + 0x18, o, sizeof(o));
@@ -111,7 +111,7 @@ static double CastInZone(uintptr_t zone, const double from[3], const double to[3
     *reinterpret_cast<void**>(rp + 0x70)       = &g_skip;
     *reinterpret_cast<uintptr_t*>(rp + 0x80)   = grid ? *grid : 0;
     *reinterpret_cast<const char**>(rp + 0x88) = g_rayTag;
-    const int n = grid && *grid ? VCall<int>(*g_physWorld, 0x1C0, static_cast<void*>(rp), 30) : 0;
+    const int n = grid && *grid ? VCall<int>(*g_physWorld, 0x1F0, static_cast<void*>(rp), 30) : 0;
     if (ref) g_releaseGrid(ref);
     const float dist = *reinterpret_cast<const float*>(hits + 0x10);
     if (n <= 0 || !*reinterpret_cast<const uint64_t*>(hits) || !(dist >= 0.0f) || dist > len) return -1;
@@ -143,7 +143,7 @@ bool GroundRay(uintptr_t zone, const double from[3], const double to[3], double 
 bool PlaceNearPlayer(double ahead, double side, double lift, double pos[3], double rot[4]) {
     uintptr_t actor, entity;
     if (!GetLocalPlayer(actor, entity)) return false;
-    const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+    const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
     if (!zone || !EntitySlotsOk(entity)) return false;
     double you[3], stand[4] = { 0, 0, 0, 1 }, buf[4] = {};
     Vec3Out(entity, 0x2B8, you);

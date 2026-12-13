@@ -94,8 +94,12 @@ template <typename T> static T Row(const char* id) { return reinterpret_cast<T>(
 // switches on with its capability.
 bool ResolveSpawnApi(const Section&, const Section&) {
     if (!ActorsCapability("spawn.helpers", "ship", "ship spawner")) return false;
-    const uintptr_t genv = reinterpret_cast<uintptr_t>(g_isOnlineFlag) - 0x60E;
-    if (!g_isOnlineFlag || reinterpret_cast<uintptr_t*>(genv + 0xA8) != g_tp.entitySystem) {
+    const uint8_t* onlineStore = sco::Sig("offline.is_online_store");
+    uint32_t onlineOff = 0x60E;
+    if (onlineStore) memcpy(&onlineOff, onlineStore + 3, sizeof(onlineOff));
+    const ptrdiff_t delta = static_cast<ptrdiff_t>(onlineOff) - 0x60E;
+    const uintptr_t genv = reinterpret_cast<uintptr_t>(g_isOnlineFlag) - onlineOff;
+    if (!g_isOnlineFlag || reinterpret_cast<uintptr_t*>(genv + 0xA8 + delta) != g_tp.entitySystem) {
         Log("[ship] spawn params / seat helper not found; ship spawner disabled");
         return false;
     }
@@ -106,8 +110,8 @@ bool ResolveSpawnApi(const Section&, const Section&) {
     g_sp.setLocation  = Row<SpawnSetLocFn>("spawn.set_location");
     g_sp.ctor         = Row<SpawnParamsCtorFn>("spawn.params_ctor");
     g_sp.findSeat     = Row<FindSeatFn>("spawn.find_seat");
-    g_sp.game         = reinterpret_cast<uintptr_t*>(genv + 0xA0);
-    g_sp.components   = reinterpret_cast<uintptr_t*>(genv + 0xB0);
+    g_sp.game         = reinterpret_cast<uintptr_t*>(genv + 0xA0 + delta);
+    g_sp.components   = reinterpret_cast<uintptr_t*>(genv + 0xB0 + delta);
     g_sp.ok = true;
 
     if (ActorsCapability("spawn.seat_picker", "ship", "seat control (using the game's default seat choice)")) {
@@ -262,26 +266,84 @@ enum class NameVia { None, Field, FieldIndirect };
 static NameVia g_nameVia = NameVia::None;
 static size_t  g_nameOff = 0;
 
-static bool SafeStrEq(const char* p, const char* want) {
-    __try { return p && !IsBadReadPtr(p, 1) && strcmp(p, want) == 0; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+struct ReadableCache {
+    uintptr_t base = 0;
+    uintptr_t end  = 0;
+};
+
+// Zero-fault readability check: Star Citizen installs a first-chance Vectored Exception Handler
+// that terminates the process BEFORE SEH (__try/__except or IsBadReadPtr) can catch 0xC0000005.
+static bool IsReadableRange(uintptr_t addr, size_t len, ReadableCache* cache = nullptr) {
+    if (!len) return true;
+    if (addr < 0x10000 || addr > 0x00007FFFFFFFFFFFull || addr + len < addr || addr + len > 0x0000800000000000ull)
+        return false;
+    const uintptr_t wantEnd = addr + len;
+    if (cache && addr >= cache->base && wantEnd <= cache->end) return true;
+    uintptr_t cur = addr;
+    while (cur < wantEnd) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        constexpr DWORD kReadMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if ((mbi.Protect & kReadMask) == 0) return false;
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd  = regionBase + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        if (cache && cur == addr) { cache->base = regionBase; cache->end = regionEnd; }
+        cur = regionEnd;
+    }
+    return true;
 }
 
-static const char* ClassNameVia(uintptr_t cls, NameVia via, size_t off) {
-    __try {
-        switch (via) {
-        case NameVia::Field:         return Rd<const char*>(cls + off);
-        case NameVia::FieldIndirect: { const uintptr_t p = Rd<uintptr_t>(cls + off); return p ? Rd<const char*>(p) : nullptr; }
-        default:                     return nullptr;
+static bool SafeCopyCString(const char* p, char* out, size_t cap, ReadableCache* cache = nullptr) {
+    if (out && cap) out[0] = '\0';
+    if (!p || !out || !cap) return false;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    for (size_t i = 0; i < cap; ++i) {
+        if (!IsReadableRange(base + i, 1, cache)) { out[0] = '\0'; return false; }
+        const char ch = p[i];
+        if (ch == '\0') { out[i] = '\0'; return i > 0; }
+        if (static_cast<unsigned char>(ch) < 0x20 || static_cast<unsigned char>(ch) > 0x7E) {
+            out[0] = '\0';
+            return false;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+        if (i + 1 >= cap) { out[0] = '\0'; return false; }
+        out[i] = ch;
+    }
+    out[0] = '\0';
+    return false;
+}
+
+static bool SafeStrEq(const char* p, const char* want, ReadableCache* cache = nullptr) {
+    if (!p || !want) return false;
+    const size_t n = strlen(want);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    return IsReadableRange(addr, n + 1, cache) && memcmp(p, want, n + 1) == 0;
+}
+
+static const char* ClassNameVia(uintptr_t cls, NameVia via, size_t off, ReadableCache* cache = nullptr) {
+    if (!IsReadableRange(cls + off, sizeof(uintptr_t), cache)) return nullptr;
+    switch (via) {
+    case NameVia::Field:
+        return Rd<const char*>(cls + off);
+    case NameVia::FieldIndirect: {
+        const uintptr_t p = Rd<uintptr_t>(cls + off);
+        return IsReadableRange(p, sizeof(const char*), cache) ? Rd<const char*>(p) : nullptr;
+    }
+    default:
+        return nullptr;
+    }
 }
 
 // Find one way to read a name that works for both classes. Only field reads are candidates: a
 // virtual call into an unverified slot could have side effects no exception handler can undo.
 static bool CalibrateName(uintptr_t a, const char* na, uintptr_t b, const char* nb) {
+    ReadableCache cache{};
     for (size_t off = 0x08; off < 0x200; off += 8)
         for (NameVia via : { NameVia::Field, NameVia::FieldIndirect })
-            if (SafeStrEq(ClassNameVia(a, via, off), na) && SafeStrEq(ClassNameVia(b, via, off), nb)) {
+            if (SafeStrEq(ClassNameVia(a, via, off, &cache), na, &cache) &&
+                SafeStrEq(ClassNameVia(b, via, off, &cache), nb, &cache)) {
                 g_nameVia = via; g_nameOff = off; return true;
             }
     return false;
@@ -317,18 +379,20 @@ static void RunRegistryProbe(uintptr_t registry) {
     FILE* f = _fsopen(tmp, "w", _SH_DENYWR);
     if (!f) { Log("[probe] can't write %s", tmp); return; }
 
+    ReadableCache nodeCache{}, strCache{};
     int total = 0, named = 0, roundTrip = 0, unconfirmed = 0, vehicles = 0, faults = 0;
     uintptr_t stack[256]; int sp = 0;
-    const uintptr_t head = Rd<uintptr_t>(registry + 0x48);
-    const uintptr_t root = Rd<uintptr_t>(head + 0x08);
-    if (root && !Rd<uint8_t>(root + 0x19)) stack[sp++] = root;
+    const uintptr_t head = IsReadableRange(registry + 0x58, sizeof(uintptr_t), &nodeCache) ? Rd<uintptr_t>(registry + 0x58) : 0;
+    const uintptr_t root = IsReadableRange(head, 0x20, &nodeCache) ? Rd<uintptr_t>(head + 0x08) : 0;
+    if (IsReadableRange(root, 0x38, &nodeCache) && !Rd<uint8_t>(root + 0x19)) stack[sp++] = root;
     while (sp && total < 500000) {
         const uintptr_t n = stack[--sp];
+        if (!IsReadableRange(n, 0x38, &nodeCache)) { ++faults; continue; }
         const uintptr_t cls = Rd<uintptr_t>(n + 0x30);
         ++total;
-        const char* name = ClassNameVia(cls, g_nameVia, g_nameOff);
+        const char* name = ClassNameVia(cls, g_nameVia, g_nameOff, &strCache);
         char copy[256] = {};
-        __try { if (name) strncpy_s(copy, name, _TRUNCATE); } __except (EXCEPTION_EXECUTE_HANDLER) { copy[0] = 0; ++faults; }
+        if (name && !SafeCopyCString(name, copy, sizeof(copy), &strCache)) copy[0] = 0;
         if (copy[0]) {
             ++named;
             // Only a name the registry resolves back to this class is evidence. A truncated field
@@ -346,7 +410,7 @@ static void RunRegistryProbe(uintptr_t registry) {
         }
         for (size_t off : { size_t(0x00), size_t(0x10) }) {
             const uintptr_t c = Rd<uintptr_t>(n + off);
-            if (c && !Rd<uint8_t>(c + 0x19) && sp < 256) stack[sp++] = c;
+            if (IsReadableRange(c, 0x38, &nodeCache) && !Rd<uint8_t>(c + 0x19) && sp < 256) stack[sp++] = c;
         }
     }
     const bool walked = sp == 0 && total < 500000;
@@ -575,7 +639,7 @@ static const char* PlayerZonePos(const double offset[3], uint64_t& zoneId, doubl
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return "you're not spawned yet";
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return "you're not in a zone";
         zoneId = ZoneId(zone);
         if (!zoneId || ZoneFromId(zoneId) != zone) return "zone id lookup mismatch";
@@ -601,7 +665,7 @@ const char* SpawnEntityInPlayerZone(const char* entityClass, const double pos[3]
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return "you're not spawned yet";
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return "you're not in a zone";
         zoneId = ZoneId(zone);
         if (!zoneId || ZoneFromId(zoneId) != zone) return "zone id lookup mismatch";
@@ -622,7 +686,7 @@ const char* SpawnPrefabInPlayerZone(const char* ocPath, const double pos[3], con
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return "you're not spawned yet";
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return "you're not in a zone";
         zoneId = ZoneId(zone);
         if (!zoneId || ZoneFromId(zoneId) != zone) return "zone id lookup mismatch";
@@ -1029,7 +1093,7 @@ static const char* TargetShipImIn() {
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return "you're not spawned yet";
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return "you're not in a zone";
         const uint64_t id = ZoneId(zone);
         const uintptr_t ship = EntityById(id);
@@ -1089,7 +1153,7 @@ static bool PlayerAboard(uint64_t shipId, const char* shipClass) {
     __try {
         uintptr_t actor, entity;
         if (!GetLocalPlayer(actor, entity)) return false;
-        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6B8);
+        const uintptr_t zone = VCall<uintptr_t>(entity, 0x6C8);
         if (!zone) return false;
         if (ZoneId(zone) == shipId) return true;
         const char* name = ZoneName(zone);
