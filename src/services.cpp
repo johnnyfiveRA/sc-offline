@@ -641,6 +641,17 @@ using NotifyClientFn = void(__fastcall*)(uintptr_t atc, uintptr_t context, const
 static NotifyClientFn g_notifyClientOrig = nullptr;
 static PermissionsContinuationFn g_permissionsContinuationOrig = nullptr;
 
+// The game passes small ints (0x2A, 7) or null in the NotifyPlayer request slot; dereferencing one
+// faults. The 2026-12-12 hangar-exit crash (exit 0xCFFFFFFF) was exactly that: request = 7, the
+// probe's first read at +0x8 hit address 0xF, and the fault was fatal (XINPUT9_1_0.dll+0x34DC4).
+// The __try inside the Log* probes did not save it in the deployed build, so the hooks refuse to
+// probe values that cannot be pointers at all. NOTE: this is a copy of the same diagnostics that
+// live in sco-core's hangar_win.cpp; the DLL links THIS copy (services.obj), not sco_asop_host.lib.
+static bool LooksLikeHeapPointer(const void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    return v >= 0x10000 && v < 0x00007FFFFFFFFFFF;
+}
+
 static void LogNotify(const uint8_t* request) {
     __try {
         Log("[atc] NotifyPlayer mode %u notification %u player 0x%llX vehicle 0x%llX", Rd<uint32_t>(reinterpret_cast<uintptr_t>(request) + 0x18),
@@ -650,7 +661,7 @@ static void LogNotify(const uint8_t* request) {
 }
 
 static void __fastcall NotifyPlayerHook(uintptr_t atc, const uint8_t* request, const void* data, uintptr_t a4) {
-    if (g_hangar[kDiagnostics].on && request && AtcBudget()) LogNotify(request);
+    if (g_hangar[kDiagnostics].on && LooksLikeHeapPointer(request) && AtcBudget()) LogNotify(request);
     g_notifyPlayerOrig(atc, request, data, a4);
 }
 
@@ -663,7 +674,7 @@ static void LogNotifyClient(const uint8_t* request) {
 }
 
 static void __fastcall NotifyClientHook(uintptr_t atc, uintptr_t context, const uint8_t* request, const void* data, uintptr_t loc, uintptr_t a6) {
-    if (g_hangar[kDiagnostics].on && request && AtcBudget()) LogNotifyClient(request);
+    if (g_hangar[kDiagnostics].on && LooksLikeHeapPointer(request) && AtcBudget()) LogNotifyClient(request);
     g_notifyClientOrig(atc, context, request, data, loc, a6);
 }
 
@@ -678,7 +689,7 @@ static void LogPermissions(const uint8_t* result) {
 static void __fastcall PermissionsContinuationHook(uintptr_t lambda, const uint8_t* result, uintptr_t a3, uintptr_t a4) {
     PrepareHub();
     HubScope hub;
-    if (g_hangar[kDiagnostics].on && result && IimBudget()) LogPermissions(result);
+    if (g_hangar[kDiagnostics].on && LooksLikeHeapPointer(result) && IimBudget()) LogPermissions(result);
     g_permissionsContinuationOrig(lambda, result, a3, a4);
 }
 
