@@ -320,7 +320,8 @@ static void LogStartup() {
         else Log("[app] signature snapshot unavailable; no host registry is published");
     }
     if (g_quitHookStatus) Log("[app] game quit hook: %s", g_quitHookStatus);
-    Log("[!] teleport: G2 REFUSE; F7/F8 consumer unavailable; read services are separate");
+    if (g_tp.ok) Log("[+] teleport & spatial reads: ready (external teleport / Travel tabs, F7/F8 via game.relocation)");
+    else         Log("[!] teleport & spatial reads: unavailable (see above)");
     if (SpawnerReady()) Log("[+] ship spawner: ready (M = menu)");
     else                Log("[!] ship spawner: unavailable (see above)");
 #ifndef SCO_ASOP_HOST_COMPOSITION
@@ -343,7 +344,8 @@ static void SetCap(const char* name, bool ready) {
 // One capability per feature, from the same readiness LogStartup prints.
 static void SetFeatureCaps() {
     SetCap("offline", g_offline);
-    SetCap("teleport", false); // G2 mutation not approved; read tables remain independently available
+    SetCap("teleport", false); // legacy builtin retired; external teleport uses game.relocation
+    SetCap("spawn.ship", SpawnerReady());
     SetCap("npc", SpawnerReady());
     SetCap("quantum", false); // movement remains REFUSE; external read commands have their own availability
     SetCap("contracts", ContractsReady());
