@@ -523,10 +523,23 @@ uintptr_t ReadVtable(uintptr_t object) {
 }
 
 // OnRequestFetchVehicles: keep each genuine fetch, so the list can be fetched again later.
+// RE diagnostics for the 5.0 list-injection work: the provider's vtable and raw list vector.
+__declspec(noinline) static void LogFetchDiag(uintptr_t provider) {
+    __try {
+        Log("[fleet-diag] fetch provider=%llX vt=%llX begin=%llX end=%llX",
+            static_cast<unsigned long long>(provider),
+            static_cast<unsigned long long>(provider ? Rd<uintptr_t>(provider) : 0),
+            static_cast<unsigned long long>(provider ? Rd<uintptr_t>(provider + kProviderBegin) : 0),
+            static_cast<unsigned long long>(provider ? Rd<uintptr_t>(provider + kProviderEnd) : 0));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 void __fastcall Hook_Fetch(uintptr_t provider, const void* event, uintptr_t a3, uintptr_t a4) {
     static volatile LONG seenFetch = 0;
-    if (!t_ourFetch && InterlockedIncrement(&seenFetch) <= 5)
+    if (!t_ourFetch && InterlockedIncrement(&seenFetch) <= 5) {
         Log("[asop] OnRequestFetchVehicles(provider=0x%llX)", static_cast<unsigned long long>(provider));
+        LogFetchDiag(provider);   // RE diagnostics; separate fn: Hook_Fetch needs object unwinding
+    }
     if (!t_ourFetch && provider && event && (On(kList) || On(kClaim) || On(kDeliver))) {
         FetchEvent f;
         f.provider = provider;

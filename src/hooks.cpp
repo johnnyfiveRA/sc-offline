@@ -457,6 +457,18 @@ static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result)
     // 5.0 reads the query status as a dword at result+0x20 (0 = success); the success byte at +0
     // was the pre-5.0 layout.
     __try { failed = Rd<uint32_t>(result + 0x20) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    // RE diagnostics for the 5.0 list-injection work (HANDOFF-version-5-updates.md): the self+0x10
+    // query object and its vtable identify the class the handler pulls ship data from.
+    static volatile LONG diag = 0;
+    if (InterlockedIncrement(&diag) <= 3) {
+        __try {
+            const uintptr_t q = Rd<uintptr_t>(self + 0x10);
+            Log("[fleet-diag] ent self=%llX result=%llX status=%u q10=%llX vt10=%llX",
+                static_cast<unsigned long long>(self), static_cast<unsigned long long>(result),
+                static_cast<unsigned>(Rd<uint32_t>(result + 0x20)), static_cast<unsigned long long>(q),
+                static_cast<unsigned long long>(q ? Rd<uintptr_t>(q) : 0));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
     if (failed && Fleet_UseGameList()) {
         static volatile LONG told = 0;
         if (!InterlockedExchange(&told, 1))
