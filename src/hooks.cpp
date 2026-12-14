@@ -454,7 +454,9 @@ static int EnsureFleetShips() {
 
 static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result) {
     bool failed = false;
-    __try { failed = Rd<uint8_t>(result) != 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    // 5.0 reads the query status as a dword at result+0x20 (0 = success); the success byte at +0
+    // was the pre-5.0 layout.
+    __try { failed = Rd<uint32_t>(result + 0x20) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (failed && Fleet_UseGameList()) {
         static volatile LONG told = 0;
         if (!InterlockedExchange(&told, 1))
@@ -464,10 +466,10 @@ static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result)
     }
     const int n = failed ? EnsureFleetShips() : 0;
     if (!n) { g_origEntitlementsResult(self, result); return; }
-    struct { uint8_t ok; uint8_t pad[7]; uint8_t* begin; uint8_t* end; uint8_t* cap; uint8_t spare[64]; } fake = {};
-    fake.ok = 1;
-    fake.begin = g_fakeEntitlements;
-    fake.end = fake.cap = g_fakeEntitlements + n * kEntitlementSize;
+    // The 5.0 success path reads nothing else from result (the old begin/end/cap fields are no
+    // longer consulted), so a zeroed buffer with status 0 at +0x20 is a valid fake success.
+    struct { uint8_t pad[0x20]; uint32_t status; uint8_t rest[0x20]; } fake = {};
+    fake.status = 0;
     static volatile LONG reported = 0;
     if (InterlockedIncrement(&reported) <= 3) Log("[fleet] online ship list unavailable -> listing %d offline ships", n);
     g_origEntitlementsResult(self, reinterpret_cast<uintptr_t>(&fake));
