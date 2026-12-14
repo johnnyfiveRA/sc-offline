@@ -9,6 +9,7 @@
 #include "sco/game/asop.h"
 #include "sco/game/offline.h"
 #include <initializer_list>
+#include <intrin.h>
 #include <nmmintrin.h>
 #include <share.h>
 
@@ -185,10 +186,13 @@ static void __fastcall Hook_InstanceGroupQuery(uintptr_t self, uintptr_t key, ui
 
 using EntitlementsResultFn = void(__fastcall*)(uintptr_t, uintptr_t);
 using RetrieveVehicleFn    = void(__fastcall*)(uintptr_t, uintptr_t);
+using EntitlementsArrayFn  = uintptr_t(__fastcall*)(uintptr_t);
 static EntitlementsResultFn g_origEntitlementsResult = nullptr;
 static RetrieveVehicleFn    g_origRetrieveVehicle = nullptr;
+static EntitlementsArrayFn  g_origEntitlementsArray = nullptr;
 static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result);
 static void __fastcall Hook_RetrieveVehicle(uintptr_t asop, uintptr_t slot);
+static uintptr_t __fastcall Hook_EntitlementsArray(uintptr_t result);
 static bool PrepareRetrieveVehicle(uint8_t* target);
 
 #else
@@ -226,6 +230,9 @@ static const HookSpec kHooks[] = {
       &PrepareInstanceGroupQuery },
     { "fleet manager ship list (offline)", "fleet.entitlements_result", "fleet.ship_list",
       5, reinterpret_cast<void*>(&Hook_EntitlementsResult), reinterpret_cast<void**>(&g_origEntitlementsResult),
+      nullptr },
+    { "fleet terminal list (offline, 5.0)", "fleet.entitlements_array", "fleet.ship_list",
+      6, reinterpret_cast<void*>(&Hook_EntitlementsArray), reinterpret_cast<void**>(&g_origEntitlementsArray),
       nullptr },
     { "fleet manager retrieve -> spaceport ATC", "asop.fleet_retrieve", "fleet.retrieve_atc",
       5, reinterpret_cast<void*>(&Hook_RetrieveVehicle), reinterpret_cast<void**>(&g_origRetrieveVehicle),
@@ -485,6 +492,43 @@ static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result)
     static volatile LONG reported = 0;
     if (InterlockedIncrement(&reported) <= 3) Log("[fleet] online ship list unavailable -> listing %d offline ships", n);
     g_origEntitlementsResult(self, reinterpret_cast<uintptr_t>(&fake));
+}
+
+// 5.0 terminal list: the ASOP builder ingests entitlement records through the result accessor
+// (fleet.entitlements_array): rax = result+8 = {begin,end}, 0x150-stride records. Offline the
+// array is empty and the terminal lists nothing; the fake-result path above can't fix that,
+// because 5.0 builds the list from these records, not the RPC result buffer. When the builder
+// ingests an empty array, hand it the ships.txt pool instead: URN-A at +0 (same fields as the
+// fake entitlements), class GUID at +0x58, state 0 at +0xC0 (owned -> the game's rental/expiry
+// and URN-B validation paths all skip), rest zero. The pool is process-lifetime and the result
+// object is never written, so nothing downstream frees our memory. Gated on the caller being
+// the builder (5.0 range 0x5FEF2B0-0x5FF2D77; its ingest call site is 0x5FEFDC8).
+static uintptr_t g_fakeArray[2] = {};
+
+uintptr_t __fastcall Hook_EntitlementsArray(uintptr_t result) {
+    const uintptr_t r = g_origEntitlementsArray(result);
+    __try {
+        if (Fleet_UseGameList()) return r;
+        const uintptr_t begin = Rd<uintptr_t>(r), end = Rd<uintptr_t>(r + 8);
+        if (begin != end) return r;   // the game's own records exist; never touch them
+        const int n = g_shipsBuilt ? g_shipCount : 0;
+        const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+        const uintptr_t base = reinterpret_cast<uintptr_t>(sco::Sig("fleet.entitlements_array")) - 0x4D88C0;
+        const uintptr_t rva = ret - base;
+        static volatile LONG diag = 0;
+        if (InterlockedIncrement(&diag) <= 5)
+            Log("[fleet-diag] entitlements array empty; caller rva=0x%llX (builder window 0x5FEF2B0-0x5FF2D77)",
+                static_cast<unsigned long long>(rva));
+        if (rva < 0x5FEF2B0 || rva >= 0x5FF2D77) return r;
+        const int count = EnsureFleetShips();
+        if (!count || !g_fakeEntitlements) return r;
+        g_fakeArray[0] = reinterpret_cast<uintptr_t>(g_fakeEntitlements);
+        g_fakeArray[1] = g_fakeArray[0] + static_cast<uintptr_t>(count) * kEntitlementSize;
+        static volatile LONG reported = 0;
+        if (InterlockedIncrement(&reported) <= 3)
+            Log("[fleet] fabricating %d entitlement records for the 5.0 terminal list", count);
+        return reinterpret_cast<uintptr_t>(g_fakeArray);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return r; }
 }
 
 static int SlotShipIndex(uintptr_t slot) {
