@@ -24,6 +24,10 @@
 
 namespace asop = sco::game::asop;
 
+// Cross-TU with hooks.cpp (5.0 offline list injection).
+void FleetInjectOfflineList(uintptr_t provider);
+uintptr_t Fleet_LastProvider();
+
 // A stored id this module took the unstow of, with no pad spawn of it pending (rc17).
 bool Fleet_IsSettlingStoredId(uint64_t id);
 
@@ -550,6 +554,9 @@ void __fastcall Hook_Fetch(uintptr_t provider, const void* event, uintptr_t a3, 
         }
     }
     g_fetchOrig(provider, event, a3, a4);
+    // 5.0: the QueryEntitlements RPC fails offline (status 14) so the terminal builder never
+    // runs and the list stays empty -- fill it ourselves right after the fetch goes out.
+    FleetInjectOfflineList(provider);
 }
 
 void __fastcall Hook_SetDataList(uintptr_t provider, void* list, uintptr_t a3, uintptr_t a4) {
@@ -1252,6 +1259,60 @@ struct TerminalSnapshot {
     int64_t info, canDeliver, deliverDisabled, canRetrieve, retrieveDisabled, canClaim, claimDisabled,
             claimedThisPatch, sameLocation, matchesFilter;   // the selected row (or row 0)
 };
+
+}   // anonymous namespace: the injection entry points below have external linkage
+
+// ---- 5.0 offline list injection ---------------------------------------------------------------
+// The 5.0 ASOP builder (accessor fleet.entitlements_array ingest) never runs offline: the RPC
+// fails and the result handler's readiness gate skips it, so provider+0xA8 stays empty. The old
+// fake-result path no longer reaches the builder either, so we fabricate the kVehicleDataSize UI
+// entries (hooks.cpp FleetFillUiEntries) and hand them to the game's own SetDataList, which
+// move-assigns provider+0xA8 and refreshes the terminal. Called on the game thread (RPC hooks).
+int FleetOfflineShipCount();
+void FleetFillUiEntries(uint8_t* out, int n, uintptr_t defName);
+bool Fleet_UseGameList();
+
+uintptr_t Fleet_LastProvider() {
+    Lock l;
+    return g_lastFetch.provider;
+}
+
+static bool RangeOk(uintptr_t a, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) != 0
+        && mbi.State == MEM_COMMIT
+        && reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize >= a + n;
+}
+
+void FleetInjectOfflineList(uintptr_t provider) {
+    if (Fleet_UseGameList() || !On(kList) || !provider) return;
+    if (!RangeOk(provider, kProviderEnd + 8)) return;
+    const int n = FleetOfflineShipCount();
+    if (!n) return;
+    // The builder's nameless-record fallback loads a default name-string pointer from rdata;
+    // reusing the game's own object keeps +0x00 valid without inventing a CryString.
+    uintptr_t defName = 0;
+    __try {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(
+            sco::Sig("asop.set_vehicle_data_list")) - 0x6056B20;
+        defName = *reinterpret_cast<uintptr_t*>(base + 0x8AEFB78);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { defName = 0; }
+    if (!defName || !RangeOk(defName, 16)) return;
+    uint8_t* entries = static_cast<uint8_t*>(malloc(static_cast<size_t>(n) * kVehicleDataSize));
+    if (!entries) return;
+    FleetFillUiEntries(entries, n, defName);
+    struct UiVec { uintptr_t begin, end, cap; };
+    UiVec v = { reinterpret_cast<uintptr_t>(entries),
+                reinterpret_cast<uintptr_t>(entries) + static_cast<size_t>(n) * kVehicleDataSize,
+                static_cast<uintptr_t>(n) };
+    g_setDataListOrig(provider, &v, 0, 0);
+    MarkEntries(provider);
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 5)
+        Log("[fleet] injected %d offline ships into the terminal list via SetDataList", n);
+}
+
+namespace {
 
 static bool ReadableRange(uintptr_t addr, size_t len) {
     if (!len) return true;

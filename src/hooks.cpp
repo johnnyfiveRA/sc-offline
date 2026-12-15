@@ -13,6 +13,10 @@
 #include <nmmintrin.h>
 #include <share.h>
 
+// fleet.cpp (5.0 offline list injection)
+void FleetInjectOfflineList(uintptr_t provider);
+uintptr_t Fleet_LastProvider();
+
 bool            g_hooksInstalled = false;
 
 // Every detour goes through sco-core's one patcher (sco/hook.h): caves near the target, the relay
@@ -492,6 +496,36 @@ static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result)
     static volatile LONG reported = 0;
     if (InterlockedIncrement(&reported) <= 3) Log("[fleet] online ship list unavailable -> listing %d offline ships", n);
     g_origEntitlementsResult(self, reinterpret_cast<uintptr_t>(&fake));
+    // 5.0: the terminal builder never runs offline, so the list stays empty; re-inject our own
+    // entries through the game's SetDataList now that the failed query has settled (game thread).
+    FleetInjectOfflineList(Fleet_LastProvider());
+}
+
+// ---- 5.0 UI-entry fabrication (used by fleet.cpp's FleetInjectOfflineList) ----------------------
+// The provider list entries are kVehicleDataSize (0x140) bytes; the 5.0 builder's ingest writes
+// the game's default name-string pointer at +0x00, the class GUID at +0x08, and the URN at
+// +0xB8 (kVehicleUrn) -- the same offsets the 4.10-era reader in fleet.cpp already parses. The
+// record fields at rec+0x50/+0x54 land at entry+0xB4/+0xB0; the ships.txt pool carries 3/1 there.
+constexpr size_t kUiEntrySize = 0x140;
+
+int FleetOfflineShipCount() { return EnsureFleetShips(); }
+
+void FleetFillUiEntries(uint8_t* out, int n, uintptr_t defName) {
+    AcquireSRWLockShared(&g_shipsLock);
+    for (int i = 0; i < n && g_fakeEntitlements; ++i) {
+        const uint8_t* e = g_fakeEntitlements + static_cast<size_t>(i) * kEntitlementSize;
+        uint8_t* u = out + static_cast<size_t>(i) * kUiEntrySize;
+        memset(u, 0, kUiEntrySize);
+        memcpy(u + 0x00, &defName, sizeof(defName));          // game's default name string ptr
+        memcpy(u + 0x08, e + 0x58, 16);                       // class GUID
+        memcpy(u + 0xB0, e + 0x54, 4);                        // rec+0x54 (1 in the pool)
+        u[0xB4] = e[0x50];                                    // rec+0x50 (3 in the pool)
+        memcpy(u + 0xB8, e + 0x00, 2);                        // URN type
+        u[0xC0] = e[0x08];                                    // URN kind
+        memcpy(u + 0xC8, e + 0x10, 8);                        // URN id (marker|shipId)
+        u[0xD8] = e[0x20];                                    // URN guid-kind
+    }
+    ReleaseSRWLockShared(&g_shipsLock);
 }
 
 // 5.0 terminal list: the ASOP builder ingests entitlement records through the result accessor
