@@ -14,5 +14,6 @@ const char* RequestShipFromAtc(uint64_t atcEntity, uint64_t player, const char* 
 // Offline fleet ships (ships.txt). Each class receives a never-reused session ID, not a row
 // position. Decode either CSCURN qword/byte order; return -1 unless currently issued. Any thread.
 int FleetShipIndexOfUrnId(const uint64_t id[2]);
+uint8_t* FleetEntRec(int i);   // i-th fabricated entitlement record (parallel to g_ships); null if none
 // Historical names remain immutable and valid for the process lifetime, even when unlisted.
 const char* FleetShipClass(int shipId);   // nullptr for an ID never assigned

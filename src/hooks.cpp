@@ -305,6 +305,10 @@ constexpr int kMaxFleetShips = 2048;
 static FleetShip* g_ships = nullptr;
 static int        g_shipCount = 0;
 static uint8_t*   g_fakeEntitlements = nullptr;
+
+uint8_t* FleetEntRec(int i) {   // parallel to g_ships[i]; null when the pool is absent
+    return g_fakeEntitlements ? g_fakeEntitlements + (size_t)i * kEntitlementSize : nullptr;
+}
 static SRWLOCK    g_shipsLock = SRWLOCK_INIT;
 static bool       g_shipsBuilt = false;
 

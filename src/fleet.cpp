@@ -1560,6 +1560,63 @@ void LogDroppedShips(uintptr_t kiosk, uintptr_t provider) {
 // ship spawns near you and the record moves stored -> retrieved, the same end state an unstow
 // takeover produces. The lift path needs the pad entity only the game's unstow context carries,
 // which offline never arrives for these rows.
+
+// ---- landed-vehicle (stow-context) injection ---------------------------------------------------
+// The list builder's "Updating landed vehicles" loop reads location-inventory records (0x28 B:
+// entitlement-rec pointer, stow context, location double, is-stowed byte) and stamps each entry
+// with the ship's stow state -- exactly what makes a row offer Retrieve. Offline that array is
+// empty, so no entry ever carries stow state. Hook the getter to fabricate one record per stored
+// ship, pointing at the fabricated entitlement rec (URN/owner/class/URN-B then match by
+// construction), and the game's own loop builds stowed entries like an online one. The container
+// is a custom pool (dtor reads a header at begin-8), so the dtor is hooked to skip our buffer.
+using LocInvGetterFn = void(__fastcall*)(uintptr_t vec, uintptr_t a2, uintptr_t a3, uintptr_t a4);
+using LocInvDtorFn   = void(__fastcall*)(uintptr_t vec);
+LocInvGetterFn g_locInvGetterOrig = nullptr;
+LocInvDtorFn   g_locInvDtorOrig   = nullptr;
+alignas(16) uint8_t g_invStorage[64 * 0x28];
+bool g_invLive = false;
+
+void __fastcall Hook_LocInvGetter(uintptr_t vec, uintptr_t a2, uintptr_t a3, uintptr_t a4) {
+    g_locInvGetterOrig(vec, a2, a3, a4);
+    if (*reinterpret_cast<uintptr_t*>(vec + 8) != *reinterpret_cast<uintptr_t*>(vec)) return;  // filled: leave alone
+    StoredShip snap[64];
+    int n = 0;
+    {
+        Lock l;
+        n = (int)std::min<size_t>(g_stored.size(), 64);
+        for (int i = 0; i < n; ++i) snap[i] = g_stored[i];
+    }
+    uint8_t* p = g_invStorage;
+    int cnt = 0;
+    for (int i = 0; i < n; ++i) {
+        uint8_t* rec = FleetEntRec(snap[i].ship);
+        if (!rec) continue;
+        memset(p, 0, 0x28);
+        *reinterpret_cast<uintptr_t*>(p + 0x00) = reinterpret_cast<uintptr_t>(rec);  // URN-A/entity/owner/state/URN-B
+        *reinterpret_cast<uint8_t*>(p + 0x20) = 1;                                    // is stowed -> entry+0x100
+        p += 0x28;
+        ++cnt;
+    }
+    if (!cnt) return;
+    g_invLive = true;
+    *reinterpret_cast<uintptr_t*>(vec)      = reinterpret_cast<uintptr_t>(g_invStorage);
+    *reinterpret_cast<uintptr_t*>(vec + 8)  = reinterpret_cast<uintptr_t>(p);
+    *reinterpret_cast<uintptr_t*>(vec + 16) = reinterpret_cast<uintptr_t>(p);
+    Log("[asop] landed-vehicle injection: %d stored ship(s) -> stow context (the rebuild stamps their rows)", cnt);
+}
+
+void __fastcall Hook_LocInvDtor(uintptr_t vec) {
+    if (g_invLive && *reinterpret_cast<uintptr_t*>(vec) >= reinterpret_cast<uintptr_t>(g_invStorage) &&
+        *reinterpret_cast<uintptr_t*>(vec) < reinterpret_cast<uintptr_t>(g_invStorage) + sizeof(g_invStorage)) {
+        *reinterpret_cast<uintptr_t*>(vec)      = 0;
+        *reinterpret_cast<uintptr_t*>(vec + 8)  = 0;
+        *reinterpret_cast<uintptr_t*>(vec + 16) = 0;
+        g_invLive = false;
+        return;
+    }
+    g_locInvDtorOrig(vec);
+}
+
 void RetrieveSelectedStored(DWORD now, int ship) {
     static int dwellShip = -1;
     static DWORD dwellAt = 0;
@@ -1644,6 +1701,18 @@ void WatchTerminal(DWORD now) {
         g_lastSelectedShip = s.ship;   // playtest 7: Retrieve identity for unstowed ships
     }
     RetrieveSelectedStored(now, s.ship);
+    // A stored ship's row only gains stow state on the next list build: replay the captured fetch
+    // (cooldown 5 s) so the landed-vehicle injection stamps it and the row becomes retrievable.
+    {
+        static DWORD lastRebuild = 0;
+        bool has = false;
+        { Lock l; has = !g_stored.empty(); }
+        if (has && g_lastFetch.provider && now - lastRebuild > 5000) {
+            lastRebuild = now;
+            if (SafeFetch(g_lastFetch))
+                Log("[asop] terminal refresh: rebuilding the list so stored ship(s) get stow state");
+        }
+    }
     if (kiosk == shownKiosk && !memcmp(&s, &shown, sizeof(s))) return;
     const bool rowsChanged = kiosk != shownKiosk || s.rows != shown.rows || s.providerRows != shown.providerRows;
     shown = s;
@@ -1853,7 +1922,11 @@ void ResolveFleetApi() {
                && EnsureHook("asop.fetch_vehicles", 5, reinterpret_cast<void*>(&Hook_Fetch), reinterpret_cast<void**>(&g_fetchOrig));
     if (On(kList))
         InstallFeature(kList, fetchOk && EnsureHook("asop.set_vehicle_data_list", 5, reinterpret_cast<void*>(&Hook_SetDataList),
-                                                    reinterpret_cast<void**>(&g_setDataListOrig)));
+                                                    reinterpret_cast<void**>(&g_setDataListOrig))
+                       && EnsureHook("asop.locinv_getter", 5, reinterpret_cast<void*>(&Hook_LocInvGetter),
+                                     reinterpret_cast<void**>(&g_locInvGetterOrig))
+                       && EnsureHook("asop.locinv_dtor", 6, reinterpret_cast<void*>(&Hook_LocInvDtor),
+                                     reinterpret_cast<void**>(&g_locInvDtorOrig)));
     if (On(kClaim)) InstallFeature(kClaim, fetchOk);
     // PTU 5.0 store owner-query override: Deliver, Store and the retrieve re-store all go through
     // CallStoreVehicle, so one hook serves all three (see Hook_VehicleOwner).
