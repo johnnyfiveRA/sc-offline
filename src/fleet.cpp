@@ -1285,7 +1285,7 @@ static bool RangeOk(uintptr_t a, size_t n) {
 }
 
 void FleetInjectOfflineList(uintptr_t provider) {
-    if (Fleet_UseGameList() || !On(kList) || !provider) return;
+    if (!On(kList) || !provider) return;  // 5.0: Plan A spoofing is provably dead (query builder never runs), so Plan B injection must not be gated by Fleet_UseGameList(); the gate was returning early and leaving the list empty
     if (!RangeOk(provider, kProviderEnd + 8)) return;
     const int n = FleetOfflineShipCount();
     if (!n) return;
