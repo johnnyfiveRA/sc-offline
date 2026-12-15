@@ -26,6 +26,7 @@ namespace asop = sco::game::asop;
 
 // Cross-TU with hooks.cpp (5.0 offline list injection).
 void FleetInjectOfflineList(uintptr_t provider);
+int FleetOfflineShipCount();
 uintptr_t Fleet_LastProvider();
 
 // A stored id this module took the unstow of, with no pad spawn of it pending (rc17).
@@ -194,7 +195,7 @@ struct RetrievedShip {
     int ship = -1; uint64_t vehicle = 0, atc = 0, pad = 0, stored = 0; uint64_t inventory[3] = {}; uint32_t location = 0;
     DWORD at = 0;
 };
-struct PadSpawnRequest { uint64_t stored = 0, pad = 0; DWORD at = 0; };
+struct PadSpawnRequest { uint64_t stored = 0, pad = 0; DWORD at = 0; int ship = -1; };  // ship: synthesized-record identity (-1 = from g_stored)
 struct PadSpawn {
     int ship = -1; uint64_t stored = 0, pad = 0, manager = 0; DWORD queuedAt = 0, liftAt = 0;
     bool resolved = false; int32_t lastState = -2;
@@ -227,6 +228,10 @@ std::vector<LiftComponent>   g_liftComponents;
 std::vector<SpawnedVehicle>  g_spawnedVehicles;
 std::vector<PadMove>         g_padMoves;
 std::vector<StoredView>      g_storedView;
+// Playtest 7: the ship index of the terminal's selected row (from its URN), cached by
+// WatchTerminal; the unstow hook uses it to identify a Retrieve of a ship this module never
+// stored. Under g_lock.
+int g_lastSelectedShip = -1;
 std::vector<RetrievedView>   g_retrievedView;
 std::vector<uint64_t>        g_pendingPadSpawnIds;     // published: stored ids with a pad spawn not yet done
 bool                         g_waitingForSpawn = false; // published: a retrieved ship's new id isn't known
@@ -560,6 +565,16 @@ void __fastcall Hook_Fetch(uintptr_t provider, const void* event, uintptr_t a3, 
 }
 
 void __fastcall Hook_SetDataList(uintptr_t provider, void* list, uintptr_t a3, uintptr_t a4) {
+    // Playtest 7: the game's refresh delivers an EMPTY list offline and applying it blanks the
+    // widget's rows until the re-inject refills (a visible flicker). When the module owns the
+    // list offline (kList on, ships available), ignore empty deliveries: skip the orig call so
+    // neither the provider vector nor the widget's row cache is reset. Non-empty lists pass.
+    if (On(kList) && provider && list && FleetOfflineShipCount() > 0) {
+        __try {
+            const uintptr_t* v = static_cast<const uintptr_t*>(list);
+            if (v[0] == v[1]) return;   // {begin,end,cap}: begin==end -> empty delivery
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
     g_setDataListOrig(provider, list, a3, a4);
     if (!On(kList) || !provider) return;
     // Playtest 6: offline the entitlement query never yields records (status 14), so the game's
@@ -732,20 +747,29 @@ void __fastcall Hook_UnstowResult(uintptr_t context, const uint8_t* result, uint
     bool ok = true;
     uint64_t vehicle = 0, pad = 0;
     if (On(kRetrieve) && context && result && ReadUnstowResult(context, result, ok, vehicle, pad) && !ok && vehicle) {
-        bool stored = false, again = false;
+        bool stored = false, again = false, queued = false;
+        int ship = -1;
         {
             Lock l;
             stored = Contains(g_storedView, [vehicle](const StoredView& s) { return s.vehicle == vehicle; });
             again = std::find(g_retrieving.begin(), g_retrieving.end(), vehicle) != g_retrieving.end();
-            if (stored && !again) {
-                g_padSpawnQueue.push_back({ vehicle, pad, GetTickCount() });
+            // Playtest 7: the kiosk can Retrieve a ship this module never stored (g_stored
+            // empty); the old gate dropped the request and the terminal sat at "Awaiting
+            // Delivery" forever. Take it over too, identifying the ship by the selected
+            // row's URN (cached by WatchTerminal); ProcessFleet synthesizes the record.
+            if (!stored && !again) ship = g_lastSelectedShip;
+            if ((stored || ship >= 0) && !again) {
+                g_padSpawnQueue.push_back({ vehicle, pad, GetTickCount(), stored ? -1 : ship });
                 g_retrieving.push_back(vehicle);
+                queued = true;
             }
         }
-        if (again || stored) {
+        if (queued || again) {
             const bool dropped = DropDeferredUnstow(context, vehicle);
-            Log("[asop] Retrieve: unstow of 0x%llX taken over%s%s", static_cast<unsigned long long>(vehicle),
-                again ? " (second unstow after the lift closed, rc14)" : ", the ship is spawned on the pad (rc12)",
+            const char* how = again ? " (second unstow after the lift closed, rc14)"
+                                    : stored ? ", the ship is spawned on the pad (rc12)"
+                                             : " (synthesized stored record; the ship is spawned on the pad)";
+            Log("[asop] Retrieve: unstow of 0x%llX taken over%s%s", static_cast<unsigned long long>(vehicle), how,
                 dropped ? "; deferred unstow cleared (rc18)" : "");
             return;
         }
@@ -1271,6 +1295,7 @@ struct TerminalSnapshot {
     int64_t providerRows;                     // the list provider's entries (the terminal drops some)
     int64_t maxShipClass, maxGroundClass;     // the terminal's docking limits (-1 = none): bigger ships aren't listed
     int64_t urnNs, urnType, urnKind, urnVariant, urnValid, deliverableField;   // the row's URN, and provider entry +0xA0
+    int ship;                                                                   // selected row's ship index via its URN (-1 unknown)
     int64_t rows, selected, deliverySystem, capacity, used;
     int64_t deliverable, deliverOk;           // rows with CanBeDelivered, and with it not disabled
     int64_t info, canDeliver, deliverDisabled, canRetrieve, retrieveDisabled, canClaim, claimDisabled,
@@ -1426,6 +1451,7 @@ bool ReadTerminal(uintptr_t kiosk, uintptr_t provider, TerminalSnapshot& s) {
         s.urnKind = Rd<uint8_t>(urn + 0x08);
         s.urnVariant = Rd<uint8_t>(urn + 0x20);
         s.urnValid = s.urnNs != 0x12 && s.urnType != 0x1F && s.urnKind != 5;
+        s.ship = s.urnValid ? FleetShipIndexOfUrnId(reinterpret_cast<const uint64_t*>(urn + kUrnId)) : -1;
         s.deliverableField = -1;
         if (provider && s.providerRows > 0) {
             const uintptr_t pb = Rd<uintptr_t>(provider + kProviderBegin);
@@ -1501,6 +1527,10 @@ void WatchTerminal(DWORD now) {
         provider = g_lastFetch.provider;
     }
     if (!ReadTerminal(kiosk, provider, s)) return;
+    if (s.ship >= 0) {
+        Lock l;
+        g_lastSelectedShip = s.ship;   // playtest 7: Retrieve identity for unstowed ships
+    }
     if (kiosk == shownKiosk && !memcmp(&s, &shown, sizeof(s))) return;
     const bool rowsChanged = kiosk != shownKiosk || s.rows != shown.rows || s.providerRows != shown.providerRows;
     shown = s;
@@ -1816,7 +1846,26 @@ void ProcessFleet(DWORD now) {
     for (const DeliverRequest& r : delivers) StartDelivery(r, now);
     for (const PadSpawnRequest& p : padSpawns) {
         auto s = std::find_if(g_stored.begin(), g_stored.end(), [&p](const StoredShip& x) { return x.vehicle == p.stored; });
-        if (s == g_stored.end()) continue;
+        if (s == g_stored.end()) {
+            // Playtest 7: Retrieve of a ship this module never stored -- synthesize the stored
+            // record from the selected row's ship so the lift spawn and the retrieved move run;
+            // without it the terminal stays at "Awaiting Delivery" (the game waits on the pad).
+            if (p.ship < 0) {
+                Log("[!] [asop] Retrieve: pad spawn for 0x%llX with no ship identity; dropped", static_cast<unsigned long long>(p.stored));
+                continue;
+            }
+            StoredShip synth;
+            synth.ship = p.ship;
+            synth.vehicle = p.stored;
+            const char* scls = FleetShipClass(p.ship);
+            synth.cls = scls ? ClassByName(scls) : 0;
+            if (!g_stations.empty()) { synth.atc = g_stations.back().atc; synth.location = g_stations.back().location; }
+            synth.storedAt = now;
+            g_stored.push_back(synth);
+            s = std::prev(g_stored.end());
+            Log("[asop] Retrieve: synthesized a stored record for %s 0x%llX (never stored this session)",
+                scls ? scls : "?", static_cast<unsigned long long>(p.stored));
+        }
         PadSpawn ps;
         ps.ship = s->ship;
         ps.stored = p.stored;
