@@ -1295,8 +1295,9 @@ void FleetInjectOfflineList(uintptr_t provider) {
     // and every injection returned silently (playtest 2, 2026-12-15).
     uint8_t* entries = static_cast<uint8_t*>(malloc(static_cast<size_t>(n) * kVehicleDataSize));
     if (!entries) return;
-    // Playtest 3: a zero name handle at entry+0x00 crashes the terminal's string getter, so a
-    // failed fill aborts the injection instead of handing zero handles to SetDataList.
+    // Playtests 3/4: a zero CryString handle (entry+0x00 name or the +0x110 cloned string)
+    // crashes the terminal's string getter, so a failed fill aborts the injection instead of
+    // handing zero handles to SetDataList.
     if (!FleetFillUiEntries(entries, n)) {
         free(entries);
         Log("[fleet] injection aborted: a name handle came out zero (string ctor/init failed)");

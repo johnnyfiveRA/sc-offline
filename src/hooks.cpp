@@ -519,8 +519,10 @@ bool FleetFillUiEntries(uint8_t* out, int n) {
     // The old "default name from rdata" shortcut was stale (the qword at base+0x8AEFB78 is 0x1
     // in 5.0.204.47090), which silently killed every injection; per-entry real names instead.
     // g_fakeEntitlements[i] is parallel to g_ships[i] (BuildFleetShips keeps them in lockstep).
-    // Playtest 3: a ZERO handle here crashes the terminal's string getter (0x4677A4 reads
-    // [handle-8]), so handles are validated and contracts.string_init makes a valid empty one.
+    // Playtests 3/4: a ZERO CryString handle crashes the terminal's string getter (0x4677A4
+    // reads [handle-8]). The entry-copy path (0x6012e00 -> 0x46b2b0 thunk -> getter) clones
+    // the string at entry+0x110 for EVERY entry -- a zeroed +0x110 was the crash, not the
+    // name at +0x00. Handles are validated; contracts.string_init makes a valid empty one.
     if (!g_strCtor) {
         g_strCtor = reinterpret_cast<StrCtorFn>(sco::Sig("fleet.string_ctor"));
         static volatile LONG ctord = 0;
@@ -538,6 +540,13 @@ bool FleetFillUiEntries(uint8_t* out, int n) {
         if (!namePtr && g_strInit) g_strInit(&namePtr);
         if (!namePtr) ok = false;
         memcpy(u + 0x00, &namePtr, sizeof(namePtr));          // per-entry CryString name handle
+        // +0x110: cloned by the entry-copy path for every entry (0x6012edc lea rcx,[rbx+0x110]
+        // -> 0x46b2b0 -> getter 0x467770). Its own handle, same text; zero => crash.
+        uint64_t str110 = 0;
+        if (g_strCtor) g_strCtor(&str110, (g_ships && i < g_shipCount) ? g_ships[i].name : "");
+        if (!str110 && g_strInit) g_strInit(&str110);
+        if (!str110) ok = false;
+        memcpy(u + 0x110, &str110, sizeof(str110));           // cloned-string field (+0x110)
         memcpy(u + 0x08, e + 0x58, 16);                       // class GUID
         memcpy(u + 0xB0, e + 0x54, 4);                        // rec+0x54 (1 in the pool)
         u[0xB4] = e[0x50];                                    // rec+0x50 (3 in the pool)
