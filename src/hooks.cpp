@@ -510,19 +510,33 @@ constexpr size_t kUiEntrySize = 0x140;
 
 int FleetOfflineShipCount() { return EnsureFleetShips(); }
 
-void FleetFillUiEntries(uint8_t* out, int n) {
+using StringInitFn = void(__fastcall*)(void*);
+static StringInitFn g_strInit = nullptr;
+
+bool FleetFillUiEntries(uint8_t* out, int n) {
     AcquireSRWLockShared(&g_shipsLock);
     // 5.0: entry+0x00 holds a CryString handle built by the game's own ctor (fleet.string_ctor).
     // The old "default name from rdata" shortcut was stale (the qword at base+0x8AEFB78 is 0x1
     // in 5.0.204.47090), which silently killed every injection; per-entry real names instead.
     // g_fakeEntitlements[i] is parallel to g_ships[i] (BuildFleetShips keeps them in lockstep).
-    if (!g_strCtor) g_strCtor = reinterpret_cast<StrCtorFn>(sco::Sig("fleet.string_ctor"));
+    // Playtest 3: a ZERO handle here crashes the terminal's string getter (0x4677A4 reads
+    // [handle-8]), so handles are validated and contracts.string_init makes a valid empty one.
+    if (!g_strCtor) {
+        g_strCtor = reinterpret_cast<StrCtorFn>(sco::Sig("fleet.string_ctor"));
+        static volatile LONG ctord = 0;
+        if (InterlockedIncrement(&ctord) <= 3)
+            Log("[fleet] UI-entry string ctor: %s", g_strCtor ? "ok" : "MISSING");
+    }
+    if (!g_strInit) g_strInit = reinterpret_cast<StringInitFn>(sco::Sig("contracts.string_init"));
+    bool ok = true;
     for (int i = 0; i < n && g_fakeEntitlements; ++i) {
         const uint8_t* e = g_fakeEntitlements + static_cast<size_t>(i) * kEntitlementSize;
         uint8_t* u = out + static_cast<size_t>(i) * kUiEntrySize;
         memset(u, 0, kUiEntrySize);
         uint64_t namePtr = 0;
         if (g_strCtor) g_strCtor(&namePtr, (g_ships && i < g_shipCount) ? g_ships[i].name : "");
+        if (!namePtr && g_strInit) g_strInit(&namePtr);
+        if (!namePtr) ok = false;
         memcpy(u + 0x00, &namePtr, sizeof(namePtr));          // per-entry CryString name handle
         memcpy(u + 0x08, e + 0x58, 16);                       // class GUID
         memcpy(u + 0xB0, e + 0x54, 4);                        // rec+0x54 (1 in the pool)
@@ -533,6 +547,7 @@ void FleetFillUiEntries(uint8_t* out, int n) {
         u[0xD8] = e[0x20];                                    // URN guid-kind
     }
     ReleaseSRWLockShared(&g_shipsLock);
+    return ok;
 }
 
 // 5.0 terminal list: the ASOP builder ingests entitlement records through the result accessor

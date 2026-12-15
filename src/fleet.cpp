@@ -1269,7 +1269,7 @@ struct TerminalSnapshot {
 // entries (hooks.cpp FleetFillUiEntries) and hand them to the game's own SetDataList, which
 // move-assigns provider+0xA8 and refreshes the terminal. Called on the game thread (RPC hooks).
 int FleetOfflineShipCount();
-void FleetFillUiEntries(uint8_t* out, int n);
+bool FleetFillUiEntries(uint8_t* out, int n);
 bool Fleet_UseGameList();
 
 uintptr_t Fleet_LastProvider() {
@@ -1295,7 +1295,13 @@ void FleetInjectOfflineList(uintptr_t provider) {
     // and every injection returned silently (playtest 2, 2026-12-15).
     uint8_t* entries = static_cast<uint8_t*>(malloc(static_cast<size_t>(n) * kVehicleDataSize));
     if (!entries) return;
-    FleetFillUiEntries(entries, n);
+    // Playtest 3: a zero name handle at entry+0x00 crashes the terminal's string getter, so a
+    // failed fill aborts the injection instead of handing zero handles to SetDataList.
+    if (!FleetFillUiEntries(entries, n)) {
+        free(entries);
+        Log("[fleet] injection aborted: a name handle came out zero (string ctor/init failed)");
+        return;
+    }
     struct UiVec { uintptr_t begin, end, cap; };
     UiVec v = { reinterpret_cast<uintptr_t>(entries),
                 reinterpret_cast<uintptr_t>(entries) + static_cast<size_t>(n) * kVehicleDataSize,
