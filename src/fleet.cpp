@@ -561,7 +561,24 @@ void __fastcall Hook_Fetch(uintptr_t provider, const void* event, uintptr_t a3, 
 
 void __fastcall Hook_SetDataList(uintptr_t provider, void* list, uintptr_t a3, uintptr_t a4) {
     g_setDataListOrig(provider, list, a3, a4);
-    if (On(kList) && provider) MarkEntries(provider);
+    if (!On(kList) || !provider) return;
+    // Playtest 6: offline the entitlement query never yields records (status 14), so the game's
+    // periodic refresh delivers an EMPTY SetDataList and wipes the injected list a few seconds
+    // after it appears (mod.log: 0 rows ~0.5-4 s after each inject; the 13:35 run also proved
+    // Deliver works on the injected list). Refill synchronously when the provider ends up
+    // empty -- FleetInjectOfflineList marks entries itself, so skip the outer MarkEntries then.
+    __try {
+        const uintptr_t b = Rd<uintptr_t>(provider + kProviderBegin);
+        const uintptr_t e = Rd<uintptr_t>(provider + kProviderEnd);
+        if (b == e) {
+            static volatile LONG reinj = 0;
+            if (InterlockedIncrement(&reinj) <= 5)
+                Log("[fleet] refresh delivered an empty list; re-injecting");
+            FleetInjectOfflineList(provider);
+            return;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    MarkEntries(provider);
 }
 
 bool ReadDeliverRequest(uintptr_t kiosk, const uint8_t* urn, DeliverRequest& r) {
