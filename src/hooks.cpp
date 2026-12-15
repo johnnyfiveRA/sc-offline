@@ -503,20 +503,27 @@ static void __fastcall Hook_EntitlementsResult(uintptr_t self, uintptr_t result)
 
 // ---- 5.0 UI-entry fabrication (used by fleet.cpp's FleetInjectOfflineList) ----------------------
 // The provider list entries are kVehicleDataSize (0x140) bytes; the 5.0 builder's ingest writes
-// the game's default name-string pointer at +0x00, the class GUID at +0x08, and the URN at
+// the ship's CryString name handle at +0x00, the class GUID at +0x08, and the URN at
 // +0xB8 (kVehicleUrn) -- the same offsets the 4.10-era reader in fleet.cpp already parses. The
 // record fields at rec+0x50/+0x54 land at entry+0xB4/+0xB0; the ships.txt pool carries 3/1 there.
 constexpr size_t kUiEntrySize = 0x140;
 
 int FleetOfflineShipCount() { return EnsureFleetShips(); }
 
-void FleetFillUiEntries(uint8_t* out, int n, uintptr_t defName) {
+void FleetFillUiEntries(uint8_t* out, int n) {
     AcquireSRWLockShared(&g_shipsLock);
+    // 5.0: entry+0x00 holds a CryString handle built by the game's own ctor (fleet.string_ctor).
+    // The old "default name from rdata" shortcut was stale (the qword at base+0x8AEFB78 is 0x1
+    // in 5.0.204.47090), which silently killed every injection; per-entry real names instead.
+    // g_fakeEntitlements[i] is parallel to g_ships[i] (BuildFleetShips keeps them in lockstep).
+    if (!g_strCtor) g_strCtor = reinterpret_cast<StrCtorFn>(sco::Sig("fleet.string_ctor"));
     for (int i = 0; i < n && g_fakeEntitlements; ++i) {
         const uint8_t* e = g_fakeEntitlements + static_cast<size_t>(i) * kEntitlementSize;
         uint8_t* u = out + static_cast<size_t>(i) * kUiEntrySize;
         memset(u, 0, kUiEntrySize);
-        memcpy(u + 0x00, &defName, sizeof(defName));          // game's default name string ptr
+        uint64_t namePtr = 0;
+        if (g_strCtor) g_strCtor(&namePtr, (g_ships && i < g_shipCount) ? g_ships[i].name : "");
+        memcpy(u + 0x00, &namePtr, sizeof(namePtr));          // per-entry CryString name handle
         memcpy(u + 0x08, e + 0x58, 16);                       // class GUID
         memcpy(u + 0xB0, e + 0x54, 4);                        // rec+0x54 (1 in the pool)
         u[0xB4] = e[0x50];                                    // rec+0x50 (3 in the pool)

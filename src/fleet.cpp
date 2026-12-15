@@ -1269,7 +1269,7 @@ struct TerminalSnapshot {
 // entries (hooks.cpp FleetFillUiEntries) and hand them to the game's own SetDataList, which
 // move-assigns provider+0xA8 and refreshes the terminal. Called on the game thread (RPC hooks).
 int FleetOfflineShipCount();
-void FleetFillUiEntries(uint8_t* out, int n, uintptr_t defName);
+void FleetFillUiEntries(uint8_t* out, int n);
 bool Fleet_UseGameList();
 
 uintptr_t Fleet_LastProvider() {
@@ -1289,18 +1289,13 @@ void FleetInjectOfflineList(uintptr_t provider) {
     if (!RangeOk(provider, kProviderEnd + 8)) return;
     const int n = FleetOfflineShipCount();
     if (!n) return;
-    // The builder's nameless-record fallback loads a default name-string pointer from rdata;
-    // reusing the game's own object keeps +0x00 valid without inventing a CryString.
-    uintptr_t defName = 0;
-    __try {
-        const uintptr_t base = reinterpret_cast<uintptr_t>(
-            sco::Sig("asop.set_vehicle_data_list")) - 0x6056B20;
-        defName = *reinterpret_cast<uintptr_t*>(base + 0x8AEFB78);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { defName = 0; }
-    if (!defName || !RangeOk(defName, 16)) return;
+    // 5.0: entry+0x00 is a per-entry CryString name handle built by FleetFillUiEntries via the
+    // game's own ctor (fleet.string_ctor). The old rdata "default name" shortcut was dead: the
+    // qword at base+0x8AEFB78 is 0x1 in 5.0.204.47090, so the defName validation always failed
+    // and every injection returned silently (playtest 2, 2026-12-15).
     uint8_t* entries = static_cast<uint8_t*>(malloc(static_cast<size_t>(n) * kVehicleDataSize));
     if (!entries) return;
-    FleetFillUiEntries(entries, n, defName);
+    FleetFillUiEntries(entries, n);
     struct UiVec { uintptr_t begin, end, cap; };
     UiVec v = { reinterpret_cast<uintptr_t>(entries),
                 reinterpret_cast<uintptr_t>(entries) + static_cast<size_t>(n) * kVehicleDataSize,
