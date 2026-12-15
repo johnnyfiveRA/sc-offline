@@ -547,6 +547,14 @@ bool FleetFillUiEntries(uint8_t* out, int n) {
         if (!str110 && g_strInit) g_strInit(&str110);
         if (!str110) ok = false;
         memcpy(u + 0x110, &str110, sizeof(str110));           // cloned-string field (+0x110)
+        // +0x118: copied raw by the entry-copy fn (0x6012f1e), never cloned, no dtor. The zero
+        // qword is the prime tofu suspect for the terminal's LOCATION column (playtest 5);
+        // a valid EMPTY string handle should render blank instead. Experiment: if the tofu
+        // persists, the binding is elsewhere (+0xF8 entity id / +0x100 / +0x108 / widget-side).
+        uint64_t h118 = 0;
+        if (g_strInit) g_strInit(&h118);
+        if (!h118) ok = false;
+        memcpy(u + 0x118, &h118, sizeof(h118));
         memcpy(u + 0x08, e + 0x58, 16);                       // class GUID
         memcpy(u + 0xB0, e + 0x54, 4);                        // rec+0x54 (1 in the pool)
         u[0xB4] = e[0x50];                                    // rec+0x50 (3 in the pool)

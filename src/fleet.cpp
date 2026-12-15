@@ -1272,6 +1272,23 @@ int FleetOfflineShipCount();
 bool FleetFillUiEntries(uint8_t* out, int n);
 bool Fleet_UseGameList();
 
+// The game's operator new (5.0.204.47090: base+0x393110; base derived from the
+// asop.set_vehicle_data_list row at RVA 0x6056B20 -- formalize as a core sig row later).
+// The provider-list destroy (0x60672B0, block free at 0x6067326) requires a game-arena
+// back-pointer at [block-8] for blocks >= 0x1000: it computes begin - [block-8] - 8 and
+// calls _invoke_watson (IAT 0x8A81298) when that is > 0x1f. The game's new writes exactly
+// that header for big blocks (raw = arena(size+0x27); block = (raw+0x27) & ~0x1f;
+// [block-8] = raw). CRT-malloc'd blocks failed the check -- the game's refresh SetDataList
+// destroyed our injected list through it (playtest 5, 2026-12-15: int3 at exe+0x7E43245,
+// stack 0x6067375 <- 0x6056BFE <- our hook). Blocks < 0x1000 carry no header and are
+// freed directly; ours (n*0x140) always takes the big path.
+using GameAllocFn = void*(__fastcall*)(size_t);
+static GameAllocFn ResolveGameNew() {
+    const uint8_t* sdl = static_cast<const uint8_t*>(sco::Sig("asop.set_vehicle_data_list"));
+    if (!sdl) return nullptr;
+    return reinterpret_cast<GameAllocFn>(reinterpret_cast<uintptr_t>(sdl) - 0x6056B20 + 0x393110);
+}
+
 uintptr_t Fleet_LastProvider() {
     Lock l;
     return g_lastFetch.provider;
@@ -1293,20 +1310,30 @@ void FleetInjectOfflineList(uintptr_t provider) {
     // game's own ctor (fleet.string_ctor). The old rdata "default name" shortcut was dead: the
     // qword at base+0x8AEFB78 is 0x1 in 5.0.204.47090, so the defName validation always failed
     // and every injection returned silently (playtest 2, 2026-12-15).
-    uint8_t* entries = static_cast<uint8_t*>(malloc(static_cast<size_t>(n) * kVehicleDataSize));
+    // Playtest 5: the block MUST come from the game's allocator -- the destroy path validates
+    // the [block-8] arena back-pointer and traps (_invoke_watson) on a CRT malloc block.
+    GameAllocFn gameNew = ResolveGameNew();
+    if (!gameNew) {
+        static volatile LONG noalloc = 0;
+        if (InterlockedIncrement(&noalloc) <= 3)
+            Log("[fleet] injection disabled: game operator new unresolved (set_vehicle_data_list row missing)");
+        return;
+    }
+    uint8_t* entries = static_cast<uint8_t*>(gameNew(static_cast<size_t>(n) * kVehicleDataSize));
     if (!entries) return;
     // Playtests 3/4: a zero CryString handle (entry+0x00 name or the +0x110 cloned string)
     // crashes the terminal's string getter, so a failed fill aborts the injection instead of
     // handing zero handles to SetDataList.
     if (!FleetFillUiEntries(entries, n)) {
-        free(entries);
-        Log("[fleet] injection aborted: a name handle came out zero (string ctor/init failed)");
+        // Leak on abort: the block belongs to the game's arena; a CRT free would corrupt it.
+        Log("[fleet] injection aborted: a name handle came out zero (string ctor/init failed); leaking %zu bytes",
+            static_cast<size_t>(n) * kVehicleDataSize);
         return;
     }
     struct UiVec { uintptr_t begin, end, cap; };
-    UiVec v = { reinterpret_cast<uintptr_t>(entries),
-                reinterpret_cast<uintptr_t>(entries) + static_cast<size_t>(n) * kVehicleDataSize,
-                static_cast<uintptr_t>(n) };
+    // cap is in BYTES: the destroy computes element count as (cap - begin) / 0x140 (0x6067301).
+    const uintptr_t vEnd = reinterpret_cast<uintptr_t>(entries) + static_cast<size_t>(n) * kVehicleDataSize;
+    UiVec v = { reinterpret_cast<uintptr_t>(entries), vEnd, vEnd };
     g_setDataListOrig(provider, &v, 0, 0);
     MarkEntries(provider);
     static volatile LONG logged = 0;
