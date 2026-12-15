@@ -11,6 +11,7 @@
 #include "fleet.h"
 #include "cvars.h"
 #include "hooks.h"
+#include "npc.h"
 #include "spawner.h"
 #include "teleport.h"
 #include "builtins/mover.h"
@@ -984,6 +985,15 @@ void RunDeliveries(DWORD now) {
             RequestRefresh(d.requestedAt + kClaimTimeoutSeconds * 1000 + kRefreshAfterClaimMs);
         }
         UnregisterPlayerVehicle(d.vehicle);
+        // Playtest 8: the stand-in must not outlive the store. A ship entity alive in the world
+        // is the one piece of state an online stored ship doesn't have, and while it lives the
+        // terminal row stays "Awaiting Delivery"/"En Route" with CanBeRetrieved 0 (the floating
+        // hull is a hazard anyway). RemoveEntityById verifies the removal and banishes on failure.
+        if (CanRemoveEntities()) {
+            RemoveEntityById(d.vehicle);
+            Log("[asop] Deliver %s: stand-in 0x%llX removed after the store (the ship is in storage, not out)",
+                cls ? cls : "?", static_cast<unsigned long long>(d.vehicle));
+        }
         g_deliveries.erase(g_deliveries.begin() + i);
     }
 }
@@ -1469,6 +1479,41 @@ bool ReadTerminal(uintptr_t kiosk, uintptr_t provider, TerminalSnapshot& s) {
     }
 }
 
+// Playtest 8: the game's own "Awaiting Delivery" -> "Stored" transition waits on a server answer
+// that never comes offline (and the claim-timeout config rc5 shortens is only filled by that
+// server flow -- the cached-config slot stays null, so the shortening is a no-op and mod.log has
+// no insurance line). The row's Retrieve bindings are plain cached bytes the widget reads every
+// frame, so force them for the ships this module stored: the Retrieve button appears and its
+// request drives the rc14-18 unstow takeover and the lift spawn as designed. Gated on the game's
+// own IsOnSameLocation binding; WatchTerminal re-applies every 500 ms while the terminal is open
+// (a refresh rebuilds the rows).
+int PatchStoredRows(uintptr_t kiosk, const std::vector<int>& ships) {
+    int patched = 0;
+    __try {
+        if (!ReadableRange(kiosk, 0x160)) return 0;
+        const uintptr_t begin = Rd<uintptr_t>(kiosk + 0x150), end = Rd<uintptr_t>(kiosk + 0x158);
+        if (end < begin || (end - begin) % 0x16C0 || (end - begin) / 0x16C0 > 8192) return 0;
+        if (end > begin && !ReadableRange(begin, end - begin)) return 0;
+        for (uintptr_t e = begin; e < end; e += 0x16C0) {
+            const uintptr_t urn = e + 0x1698;
+            if (Rd<uint8_t>(urn) == 0x12 || Rd<uint8_t>(urn + 1) == 0x1F || Rd<uint8_t>(urn + 8) == 5) continue;   // no URN
+            const int ship = FleetShipIndexOfUrnId(reinterpret_cast<const uint64_t*>(urn + kUrnId));
+            if (ship < 0) continue;
+            bool ours = false;
+            for (int s : ships)
+                if (s == ship) { ours = true; break; }
+            if (!ours) continue;
+            if (Rd<uint8_t>(e + 0xAC0 + 0x41) != 1) continue;   // the game's own location gate
+            *reinterpret_cast<uint8_t*>(e + 0x368 + 0x41) = 1;   // CanBeRetrieved
+            *reinterpret_cast<uint8_t*>(e + 0x3B0 + 0x41) = 0;   // IsRetrieveDisabled
+            ++patched;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return patched;
+    }
+    return patched;
+}
+
 // The fleet ships the provider lists but the terminal leaves out (its row filter, 0x56B7E10: the
 // docking limits, the vehicle record's listable flag, vehicle types the terminal doesn't take).
 // Returns how many; out gets up to max fleet indices.
@@ -1520,6 +1565,24 @@ void WatchTerminal(DWORD now) {
     if (!kiosk || now - g_openKioskAt > 180000 || now - last < 500 || lines > 300) return;
     last = now;
     if (ReadVtable(kiosk) != g_openKioskVtable) return;   // the terminal streamed out
+    // Playtest 8: force the stored rows' Retrieve bindings before the snapshot, so the change
+    // line reports the patched state (see PatchStoredRows).
+    {
+        std::vector<int> ships;
+        {
+            Lock l;
+            ships.reserve(g_storedView.size());
+            for (const StoredView& v : g_storedView) ships.push_back(v.ship);
+        }
+        if (!ships.empty()) {
+            static bool patchLogged = false;
+            const int patched = PatchStoredRows(kiosk, ships);
+            if (patched && !patchLogged) {
+                patchLogged = true;
+                Log("[asop] terminal: forced CanBeRetrieved on %d stored row(s) (the game's own transition waits on the server; the Retrieve button then drives the lift spawn)", patched);
+            }
+        }
+    }
     TerminalSnapshot s = {};
     uintptr_t provider = 0;
     {
