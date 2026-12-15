@@ -1554,6 +1554,55 @@ void LogDroppedShips(uintptr_t kiosk, uintptr_t provider) {
     Log("[asop] terminal leaves out %d listed ship(s): %s%s", n, list, n > 40 ? ", ..." : "");
 }
 
+// Playtest 9: the terminal's own Retrieve never appears for a delivered ship offline -- the row's
+// action is server-driven and the cached canRetrieve bool is not what the button reads (the patch
+// of it showed no UI change). Selecting a stored row for 3 s retrieves it the mod way instead: the
+// ship spawns near you and the record moves stored -> retrieved, the same end state an unstow
+// takeover produces. The lift path needs the pad entity only the game's unstow context carries,
+// which offline never arrives for these rows.
+void RetrieveSelectedStored(DWORD now, int ship) {
+    static int dwellShip = -1;
+    static DWORD dwellAt = 0;
+    static int lastDone = -1;
+    if (ship < 0 || ship != dwellShip) { dwellShip = ship; dwellAt = now; return; }
+    if (ship == lastDone || now - dwellAt < 3000) return;
+    StoredShip s;
+    {
+        Lock l;
+        auto it = std::find_if(g_stored.begin(), g_stored.end(), [ship](const StoredShip& x) { return x.ship == ship; });
+        if (it == g_stored.end()) return;
+        if (Contains(g_retrieved, [ship](const RetrievedShip& r) { return r.ship == ship; })
+            || Contains(g_padSpawns, [ship](const PadSpawn& p) { return p.ship == ship; })) return;
+        s = *it;
+    }
+    const char* cls = FleetShipClass(ship);
+    if (!cls) return;
+    const double up[3] = { 0, 0, 300 };
+    uint64_t id = 0;
+    if (const char* err = SpawnEntityNearPlayer(cls, up, id)) {
+        Log("[!] [asop] Retrieve (selected row): spawn failed: %s", err);
+        return;
+    }
+    RegisterPlayerVehicle(id);
+    {
+        Lock l;
+        g_stored.erase(std::find_if(g_stored.begin(), g_stored.end(),
+                                    [&s](const StoredShip& x) { return x.vehicle == s.vehicle; }));
+        RetrievedShip r;
+        r.ship = s.ship;
+        r.vehicle = id;          // self-contained: no OnVehicleSpawned event for a mod-side spawn
+        r.atc = s.atc;
+        r.stored = s.vehicle;
+        memcpy(r.inventory, s.inventory, sizeof(r.inventory));
+        r.location = s.location;
+        r.at = now;
+        g_retrieved.push_back(r);
+    }
+    lastDone = ship;
+    Log("[asop] Retrieve (selected row): %s 0x%llX spawned near you 300 m up (the terminal's own Retrieve needs the server offline)",
+        cls, static_cast<unsigned long long>(id));
+}
+
 // Every 500 ms for 3 minutes after a terminal opens: one line whenever what it shows changes
 // (a row click changes "selected").
 void WatchTerminal(DWORD now) {
@@ -1594,6 +1643,7 @@ void WatchTerminal(DWORD now) {
         Lock l;
         g_lastSelectedShip = s.ship;   // playtest 7: Retrieve identity for unstowed ships
     }
+    RetrieveSelectedStored(now, s.ship);
     if (kiosk == shownKiosk && !memcmp(&s, &shown, sizeof(s))) return;
     const bool rowsChanged = kiosk != shownKiosk || s.rows != shown.rows || s.providerRows != shown.providerRows;
     shown = s;
