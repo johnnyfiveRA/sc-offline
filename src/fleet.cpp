@@ -744,10 +744,14 @@ bool DropDeferredUnstow(uintptr_t context, uint64_t vehicle) {
 // failure path calls the null internal services hub (rc12). For a stored ship of this module the
 // failure handler doesn't run: the ship is spawned new on the pad instead (8.4). A second failed
 // unstow of the same ship (after the lift closed) is already on its way (rc14).
+void NoteEntityId(uint64_t id);
+void CapturePad(uint64_t pad);
+
 void __fastcall Hook_UnstowResult(uintptr_t context, const uint8_t* result, uintptr_t a3, uintptr_t a4) {
     bool ok = true;
     uint64_t vehicle = 0, pad = 0;
     if (On(kRetrieve) && context && result && ReadUnstowResult(context, result, ok, vehicle, pad) && !ok && vehicle) {
+        if (pad) { NoteEntityId(vehicle); CapturePad(pad); }   // playtest 12: the game's own pad
         bool stored = false, again = false, queued = false;
         int ship = -1;
         {
@@ -891,6 +895,159 @@ uint64_t FindLiftManager(uint64_t pad, char* padName, size_t n) {
     return id;
 }
 
+// ---- Hangar pads and the stored-state rebuild (playtest 12) --------------------------------
+// RunPadSpawns needs the station's LandingArea entity, and offline the kiosk's unstow request
+// does not carry one (the pad of a queued request is often 0). Pads come from two sources: ones
+// the game itself assigns (unstow and pad-vehicle events) and a bounded walk of the entity-id
+// space below the newest id seen this session, filtered to entities named LandingArea_*. Both
+// are matched to the ship's station by zone when the zone can be read.
+struct FoundPad { uint64_t id = 0; uint64_t zone = 0; char name[64] = {}; };
+std::vector<uint64_t> g_capturedPads;
+std::vector<FoundPad> g_scannedPads;
+uint64_t g_maxSeenEntityId = 0;
+uint64_t g_padScanCursor = 0;
+bool     g_padScanDone = false;
+uint64_t g_padScanIds = 0;
+constexpr uint64_t kPadScanBudget = 80000000;   // ids below the anchor, at most
+
+int PatchStoredRows(uintptr_t kiosk, const std::vector<int>& ships);   // defined below
+void PublishViews(DWORD now);                                          // defined below
+
+void NoteEntityId(uint64_t id) { if (id && id > g_maxSeenEntityId) g_maxSeenEntityId = id; }
+
+void CapturePad(uint64_t pad) {
+    if (!pad) return;
+    Lock l;
+    if (g_capturedPads.size() < 32 && !Contains(g_capturedPads, [pad](uint64_t x) { return x == pad; })) {
+        g_capturedPads.push_back(pad);
+        Log("[asop] pad captured: 0x%llX (%d total)", static_cast<unsigned long long>(pad), (int)g_capturedPads.size());
+    }
+}
+
+// One bounded chunk of the id-space walk, game thread; reads are SEH-guarded in ReadEntityPlace.
+void ScanLandingPads(uint64_t maxIds) {
+    if (g_padScanDone) return;
+    const uint64_t anchor = g_maxSeenEntityId;
+    if (!anchor) return;
+    if (!g_padScanCursor) {
+        g_padScanCursor = anchor;
+        Log("[asop] landing-area scan: walking 0x%llX downward for LandingArea_* entities",
+            static_cast<unsigned long long>(anchor));
+    }
+    uint64_t lo = g_padScanCursor > maxIds ? g_padScanCursor - maxIds : 0;
+    char name[96];
+    for (uint64_t id = g_padScanCursor; id > lo && g_padScanIds < kPadScanBudget; --id, ++g_padScanIds) {
+        uint64_t zone = 0;
+        if (!ReadEntityPlace(id, name, sizeof(name), zone)) continue;
+        if (strncmp(name, "LandingArea_", 12) != 0) continue;
+        Lock l;
+        if (g_scannedPads.size() >= 64) break;
+        FoundPad f;
+        f.id = id;
+        f.zone = zone;
+        strncpy_s(f.name, name, _TRUNCATE);
+        g_scannedPads.push_back(f);
+        Log("[asop] landing-area scan: pad %s (0x%llX, zone 0x%llX)", f.name,
+            static_cast<unsigned long long>(id), static_cast<unsigned long long>(zone));
+    }
+    g_padScanCursor = lo;
+    if (g_padScanIds && g_padScanIds % 4000000 < maxIds)
+        Log("[asop] landing-area scan: %llu M ids below the anchor, %d pad(s) so far",
+            static_cast<unsigned long long>(g_padScanIds / 1000000), (int)g_scannedPads.size());
+    if (g_scannedPads.size() >= 64 || g_padScanIds >= kPadScanBudget || lo == 0) {
+        g_padScanDone = true;
+        Log("[asop] landing-area scan done: %d pad(s) in %llu M ids",
+            (int)g_scannedPads.size(), static_cast<unsigned long long>(g_padScanIds / 1000000));
+    }
+}
+
+// The pad a Retrieve of a ship stored at `atc` should use: a captured pad in the ship's zone
+// first, then a scanned one; the first of either when the zone cannot be read. 0: none yet.
+uint64_t PickPad(uint64_t atc) {
+    uint64_t zone = 0;
+    char name[96];
+    if (!atc || !ReadEntityPlace(atc, name, sizeof(name), zone)) zone = 0;
+    Lock l;
+    for (uint64_t pad : g_capturedPads) {
+        char pn[96];
+        uint64_t pz = 0;
+        if (!ReadEntityPlace(pad, pn, sizeof(pn), pz)) continue;
+        if (!zone || pz == zone) return pad;
+    }
+    for (const FoundPad& f : g_scannedPads)
+        if (!zone || f.zone == zone) return f.id;
+    return 0;
+}
+
+// The pad for the stored vehicle behind a pad-spawn request (the request itself has no zone).
+uint64_t ResolvePadForStored(uint64_t storedVehicle) {
+    uint64_t atc = 0;
+    {
+        Lock l;
+        auto s = std::find_if(g_stored.begin(), g_stored.end(),
+                              [storedVehicle](const StoredShip& x) { return x.vehicle == storedVehicle; });
+        if (s != g_stored.end()) atc = s->atc;
+    }
+    ScanLandingPads(2000000);
+    return PickPad(atc);
+}
+
+// Playtest 12: rebuild and repatch right after a store, while the terminal is open and the ship
+// is actually stored. In playtest 11 both ships were retrieved ~0.5 s after the store, so the
+// periodic rebuild never ran against a stored ship and the stow-state machinery had nothing to
+// act on -- the rows stayed "Awaiting Delivery" and Retrieve went nowhere.
+void RefreshStoredState(const char* why) {
+    PublishViews(GetTickCount());
+    FetchEvent f;
+    {
+        Lock l;
+        f = g_lastFetch;
+    }
+    const bool rebuilt = f.provider && SafeFetch(f);
+    int patched = 0;
+    const uintptr_t kiosk = g_openKiosk;
+    if (kiosk && ReadVtable(kiosk) == g_openKioskVtable) {
+        std::vector<int> ships;
+        {
+            Lock l;
+            for (const StoredView& v : g_storedView) ships.push_back(v.ship);
+        }
+        if (!ships.empty()) patched = PatchStoredRows(kiosk, ships);
+    }
+    Log("[asop] stored-state refresh (%s): list rebuild %s, %d stored row(s) patched",
+        why, rebuilt ? "done" : "no fetch captured yet", patched);
+}
+
+// Last resort when no pad can be used: the ship comes up beside the player (playtest 11 behavior).
+bool SpawnStoredMidair(const StoredShip& s, DWORD now, const char* why) {
+    const char* cls = FleetShipClass(s.ship);
+    if (!cls) return false;
+    const double up[3] = { 0, 0, 300 };
+    uint64_t id = 0;
+    if (const char* err = SpawnEntityNearPlayer(cls, up, id)) {
+        Log("[!] [asop] Retrieve %s (%s): spawn failed: %s", cls, why, err);
+        return false;
+    }
+    NoteEntityId(id);
+    RegisterPlayerVehicle(id);
+    {
+        Lock l;
+        g_stored.erase(std::find_if(g_stored.begin(), g_stored.end(),
+                                    [&s](const StoredShip& x) { return x.vehicle == s.vehicle; }));
+        RetrievedShip r;
+        r.ship = s.ship;
+        r.vehicle = id;          // self-contained: no OnVehicleSpawned event for a mod-side spawn
+        r.atc = s.atc;
+        r.stored = s.vehicle;
+        memcpy(r.inventory, s.inventory, sizeof(r.inventory));
+        r.location = s.location;
+        r.at = now;
+        g_retrieved.push_back(r);
+    }
+    Log("[asop] Retrieve %s (%s): spawned near you 300 m up", cls, why);
+    return true;
+}
+
 void RequestRefresh(DWORD at) { g_refreshDue.push_back(at); }
 
 void PublishViews(DWORD now) {
@@ -983,6 +1140,12 @@ void RunDeliveries(DWORD now) {
             // claim request has timed out (doc 7.4).
             RequestRefresh(d.requestedAt + kDeliverySettleMs + kRefreshAfterStoreMs);
             RequestRefresh(d.requestedAt + kClaimTimeoutSeconds * 1000 + kRefreshAfterClaimMs);
+            NoteEntityId(d.vehicle);
+            // Playtest 12: rebuild and repatch NOW, while the ship is actually stored and the
+            // terminal is open. In playtest 11 both ships were retrieved ~0.5 s after the store,
+            // so the periodic rebuild never ran against a stored ship and the stow-state
+            // injection and row patch had nothing to act on ("awaiting delivery" stuck).
+            RefreshStoredState("store");
         }
         UnregisterPlayerVehicle(d.vehicle);
         // Playtest 8: the stand-in must not outlive the store. A ship entity alive in the world
@@ -1044,9 +1207,25 @@ void RunPadSpawns(DWORD now) {
         char padName[96] = "";
         if (!p.resolved) {
             uint64_t zone = 0;
-            if (!ReadEntityPlace(p.pad, padName, sizeof(padName), zone)) {
-                if (now - p.queuedAt > kPadSpawnGiveUpMs) {
-                    Log("[!] [asop] Retrieve %s: the pad 0x%llX never streamed in; given up", cls ? cls : "?", static_cast<unsigned long long>(p.pad));
+            if (!p.pad || !ReadEntityPlace(p.pad, padName, sizeof(padName), zone)) {
+                // Playtest 12: offline the request often carries no pad (or one that never
+                // streams in). Resolve the station's pad from the captured/scanned entities.
+                const uint64_t found = ResolvePadForStored(p.stored);
+                if (found && ReadEntityPlace(found, padName, sizeof(padName), zone)) {
+                    if (found != p.pad)
+                        Log("[asop] Retrieve %s: the request's pad 0x%llX is unusable; using %s 0x%llX",
+                            cls ? cls : "?", static_cast<unsigned long long>(p.pad),
+                            padName[0] ? padName : "?", static_cast<unsigned long long>(found));
+                    p.pad = found;
+                } else if (now - p.queuedAt > kPadSpawnGiveUpMs) {
+                    if (p.pad)
+                        Log("[!] [asop] Retrieve %s: the pad 0x%llX never streamed in; given up", cls ? cls : "?", static_cast<unsigned long long>(p.pad));
+                    else
+                        Log("[!] [asop] Retrieve %s: no landing-area pad found for this station; given up", cls ? cls : "?");
+                    // Last resort: bring the ship up beside the player so Retrieve still works.
+                    auto s = std::find_if(g_stored.begin(), g_stored.end(),
+                                          [&p](const StoredShip& x) { return x.vehicle == p.stored; });
+                    if (s != g_stored.end()) SpawnStoredMidair(*s, now, "no usable hangar pad");
                     g_padSpawns.erase(g_padSpawns.begin() + i);
                     continue;
                 }
@@ -1503,7 +1682,11 @@ int PatchStoredRows(uintptr_t kiosk, const std::vector<int>& ships) {
             for (int s : ships)
                 if (s == ship) { ours = true; break; }
             if (!ours) continue;
-            if (Rd<uint8_t>(e + 0xAC0 + 0x41) != 1) continue;   // the game's own location gate
+            // Playtest 12: do NOT gate on the game's IsOnSameLocation binding -- offline that
+            // server-driven byte never leaves 0 (every stored row logged 0), so the old gate
+            // skipped every row and this patch was a no-op. Force it to 1 instead, then the
+            // retrieve bindings.
+            *reinterpret_cast<uint8_t*>(e + 0xAC0 + 0x41) = 1;   // IsOnSameLocation (forced)
             *reinterpret_cast<uint8_t*>(e + 0x368 + 0x41) = 1;   // CanBeRetrieved
             *reinterpret_cast<uint8_t*>(e + 0x3B0 + 0x41) = 0;   // IsRetrieveDisabled
             ++patched;
@@ -1634,30 +1817,16 @@ void RetrieveSelectedStored(DWORD now, int ship) {
     }
     const char* cls = FleetShipClass(ship);
     if (!cls) return;
-    const double up[3] = { 0, 0, 300 };
-    uint64_t id = 0;
-    if (const char* err = SpawnEntityNearPlayer(cls, up, id)) {
-        Log("[!] [asop] Retrieve (selected row): spawn failed: %s", err);
-        return;
-    }
-    RegisterPlayerVehicle(id);
+    // Playtest 12: route through the pad-spawn flow (the lift lowers and the ship spawns on the
+    // platform). RunPadSpawns resolves the station's pad; a midair spawn beside the player is
+    // its last-resort fallback when no pad can be found.
     {
         Lock l;
-        g_stored.erase(std::find_if(g_stored.begin(), g_stored.end(),
-                                    [&s](const StoredShip& x) { return x.vehicle == s.vehicle; }));
-        RetrievedShip r;
-        r.ship = s.ship;
-        r.vehicle = id;          // self-contained: no OnVehicleSpawned event for a mod-side spawn
-        r.atc = s.atc;
-        r.stored = s.vehicle;
-        memcpy(r.inventory, s.inventory, sizeof(r.inventory));
-        r.location = s.location;
-        r.at = now;
-        g_retrieved.push_back(r);
+        if (!Contains(g_padSpawnQueue, [s](const PadSpawnRequest& r) { return r.stored == s.vehicle; }))
+            g_padSpawnQueue.push_back({ s.vehicle, 0, now, -1 });
     }
     lastDone = ship;
-    Log("[asop] Retrieve (selected row): %s 0x%llX spawned near you 300 m up (the terminal's own Retrieve needs the server offline)",
-        cls, static_cast<unsigned long long>(id));
+    Log("[asop] Retrieve (selected row): %s queued for its hangar pad (the lift lowers and the ship spawns on it)", cls);
 }
 
 // Every 500 ms for 3 minutes after a terminal opens: one line whenever what it shows changes
@@ -1707,6 +1876,7 @@ void WatchTerminal(DWORD now) {
         static DWORD lastRebuild = 0;
         bool has = false;
         { Lock l; has = !g_stored.empty(); }
+        if (has) ScanLandingPads(250000);   // one chunk per tick until the walk is done
         if (has && g_lastFetch.provider && now - lastRebuild > 5000) {
             lastRebuild = now;
             if (SafeFetch(g_lastFetch))
@@ -2001,6 +2171,8 @@ uint64_t Fleet_RetrievedShipOwner(uint64_t vehicle) {
 
 void Fleet_OnPadVehicle(uint64_t atcEntity, uint64_t padEntity, uint64_t vehicle) {
     if (!g_enabled || !atcEntity || !padEntity || !vehicle) return;
+    NoteEntityId(padEntity);
+    CapturePad(padEntity);   // playtest 12: the game assigned this pad -- remember it
     Lock l;
     if (Contains(g_retrievedView, [vehicle](const RetrievedView& r) { return r.vehicle == vehicle; }))
         g_padMoves.push_back({ atcEntity, padEntity, vehicle });
