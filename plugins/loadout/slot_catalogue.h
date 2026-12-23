@@ -2,6 +2,8 @@
 #pragma once
 #include "sc_loadout.h"
 #include "sco_content.h"
+#include "../picker.h"
+#include "readable_name.h"
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -23,6 +25,7 @@ inline constexpr NamedSlot kSlots[]{
 };
 struct Data {
     std::array<std::vector<std::string>,std::size(kSlots)> classes;
+    std::array<std::vector<std::string>,std::size(kSlots)> labels;
     uint32_t count=0;
 };
 inline std::string_view Trim(std::string_view value) {
@@ -30,12 +33,7 @@ inline std::string_view Trim(std::string_view value) {
     return first==value.npos ? std::string_view{} : value.substr(first,value.find_last_not_of(" \t\r")-first+1);
 }
 inline bool Same(std::string_view a,std::string_view b) {
-    if(a.size()!=b.size())return false;
-    for(size_t i=0;i<a.size();++i) {
-        const auto lower=[](unsigned char c){return c>='A'&&c<='Z'?static_cast<unsigned char>(c+32):c;};
-        if(lower(static_cast<unsigned char>(a[i]))!=lower(static_cast<unsigned char>(b[i])))return false;
-    }
-    return true;
+    return sco::picker::EqualAsciiInsensitive(a,b);
 }
 // Display names from Alpha-Rome0's public GPL PR127, source 7ea9731b693bb9042ccbb721099ca88acb80d6f4.
 inline std::string_view Alias(std::string_view value) {
@@ -52,17 +50,24 @@ inline std::string_view Alias(std::string_view value) {
     for(const auto& name:names)if(Same(value,name.cls))return name.label;
     return {};
 }
+// What the player reads. The raw class stays the identity that is sent; it is not shown.
 inline std::string Display(std::string_view value) {
     const auto alias=Alias(value);
-    return alias.empty()?std::string(value):std::string(alias)+" ["+std::string(value)+"]";
+    return alias.empty()?Readable(value):std::string(alias);
+}
+inline std::string DisplayLabel(const Data& data,size_t slot,size_t index) {
+    if(slot<data.labels.size() && index<data.labels[slot].size() && !data.labels[slot][index].empty())
+        return data.labels[slot][index];
+    return Display(data.classes[slot][index]);
 }
 inline bool Contains(std::string_view text,std::string_view query) {
-    if(query.size()>text.size())return false;
-    for(size_t i=0;i<=text.size()-query.size();++i)if(Same(text.substr(i,query.size()),query))return true;
-    return false;
+    return sco::picker::MatchesEveryWordAsciiInsensitive(text,query);
 }
 inline bool Matches(std::string_view value,std::string_view query) {
-    return Contains(value,query)||Contains(Alias(value),query);
+    return Contains(value,query)||Contains(Alias(value),query)||Contains(Readable(value),query);
+}
+inline bool Matches(std::string_view value,std::string_view label,std::string_view query) {
+    return (!label.empty()&&Contains(label,query))||Matches(value,query);
 }
 inline std::vector<int32_t> Rows(const std::vector<std::string>& classes,int32_t selected,std::string_view filter) {
     std::vector<int32_t> rows{0};
@@ -91,11 +96,18 @@ inline sco_result Parse(std::string_view bytes,Data& out) {
             if(section==std::size(kSlots)||seen[section])return SCO_BAD_ARG;
             seen[section]=true;continue;
         }
-        if(section==std::size(kSlots)||!Class(line))return SCO_BAD_ARG;
+        if(section==std::size(kSlots))return SCO_BAD_ARG;
+        const auto pipe=line.find('|');
+        const auto cls=pipe==line.npos?line:Trim(line.substr(0,pipe));
+        const auto label=pipe==line.npos?std::string_view{}:Trim(line.substr(pipe+1));
+        if(!Class(cls))return SCO_BAD_ARG;
+        if(!label.empty()&&(label.size()>160||!sco::picker::PrintableUtf8(label)))return SCO_BAD_ARG;
         auto& values=next.classes[section];
-        if(values.size()==255||next.count==3000)return SCO_TOO_MANY;
-        for(const auto& old:values)if(Same(old,line))return SCO_BAD_ARG;
-        values.emplace_back(line);++next.count;
+        if(values.size()==2000||next.count==8000)return SCO_TOO_MANY;
+        for(const auto& old:values)if(Same(old,cls))return SCO_BAD_ARG;
+        values.emplace_back(cls);
+        next.labels[section].emplace_back(label);
+        ++next.count;
     }
     out=std::move(next);return SCO_OK;
 }
