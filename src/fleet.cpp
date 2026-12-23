@@ -59,7 +59,7 @@ constexpr size_t kVehicleDataSize = 0x140;   // SVehicleProviderData
 constexpr size_t kVehicleUrn      = 0xB8;    // CSCURN in a list entry
 constexpr size_t kVehicleUrnSize  = 0x28;
 constexpr size_t kUrnId           = 0x10;    // the 16-byte id in a CSCURN
-constexpr size_t kProviderBegin   = 0xA8, kProviderEnd = 0xB0;
+constexpr size_t kProviderBegin   = 0x98, kProviderEnd = 0xA0;
 constexpr size_t kRequestClass    = 0x98;    // SATCActionRequest: IEntityClass*
 constexpr size_t kLiftStateField  = 0x60;    // CSCLoadingPlatformManager: int32 state
 
@@ -388,10 +388,13 @@ bool CallRequestCancel(uintptr_t atc, uint64_t player) {
     __try { g_requestCancel(atc, player); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+bool ReadableRange(uintptr_t addr, size_t len);
+uintptr_t ReadVtable(uintptr_t object);
+
 // Replays a captured fetch on its provider (doc 5.3): the terminal fetches its list again.
 bool SafeFetch(const FetchEvent& f) {
+    if (!f.provider || ReadVtable(f.provider) != f.vtable) return false;   // the provider is gone
     __try {
-        if (!f.provider || Rd<uintptr_t>(f.provider) != f.vtable) return false;   // the provider is gone
         t_ourFetch = true;
         g_fetchOrig(f.provider, f.event, 0, 0);
         t_ourFetch = false;
@@ -525,10 +528,12 @@ uintptr_t __fastcall Hook_FindCaller(uintptr_t game, const uint64_t* id) {
 }
 
 bool CopyEvent(const void* event, uint8_t* out) {
+    if (!ReadableRange(reinterpret_cast<uintptr_t>(event), 0x20)) return false;
     __try { memcpy(out, event, 0x20); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 uintptr_t ReadVtable(uintptr_t object) {
+    if (!ReadableRange(object, sizeof(uintptr_t))) return 0;
     __try { return Rd<uintptr_t>(object); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
@@ -1503,21 +1508,37 @@ int FleetOfflineShipCount();
 bool FleetFillUiEntries(uint8_t* out, int n);
 bool Fleet_UseGameList();
 
-// The game's operator new (5.0.204.47090: base+0x393110; base derived from the
-// asop.set_vehicle_data_list row at RVA 0x6056B20 -- formalize as a core sig row later).
-// The provider-list destroy (0x60672B0, block free at 0x6067326) requires a game-arena
-// back-pointer at [block-8] for blocks >= 0x1000: it computes begin - [block-8] - 8 and
-// calls _invoke_watson (IAT 0x8A81298) when that is > 0x1f. The game's new writes exactly
-// that header for big blocks (raw = arena(size+0x27); block = (raw+0x27) & ~0x1f;
-// [block-8] = raw). CRT-malloc'd blocks failed the check -- the game's refresh SetDataList
-// destroyed our injected list through it (playtest 5, 2026-12-15: int3 at exe+0x7E43245,
-// stack 0x6067375 <- 0x6056BFE <- our hook). Blocks < 0x1000 carry no header and are
-// freed directly; ours (n*0x140) always takes the big path.
+// The game's raw operator new(size_t), resolved dynamically from SetDataList's
+// `mov ecx, 8; call operator_new` (B9 08 00 00 00 E8 rel32, at SetDataList+0x10B in 5.0.205).
+// The provider-list destroy (vector<SVehicleProviderData>::clear) expects MSVC's
+// std::_Allocate_manually_vector_aligned layout for blocks >= 0x1000:
+//   raw = operator_new(bytes + 0x27); aligned = (raw + 0x27) & ~0x1F; [aligned - 8] = raw.
+// Blocks < 0x1000 are freed directly with operator_delete(ptr).
 using GameAllocFn = void*(__fastcall*)(size_t);
-static GameAllocFn ResolveGameNew() {
+static GameAllocFn ResolveGameRawNew() {
     const uint8_t* sdl = static_cast<const uint8_t*>(sco::Sig("asop.set_vehicle_data_list"));
     if (!sdl) return nullptr;
-    return reinterpret_cast<GameAllocFn>(reinterpret_cast<uintptr_t>(sdl) - 0x6056B20 + 0x393110);
+    for (size_t i = 0xD0; i < 0x160; ++i) {
+        if (sdl[i] == 0xB9 && sdl[i + 1] == 0x08 && sdl[i + 2] == 0x00 &&
+            sdl[i + 3] == 0x00 && sdl[i + 4] == 0x00 && sdl[i + 5] == 0xE8) {
+            int32_t rel = 0;
+            memcpy(&rel, sdl + i + 6, sizeof(rel));
+            return reinterpret_cast<GameAllocFn>(sdl + i + 10 + rel);
+        }
+    }
+    return nullptr;
+}
+
+static uint8_t* AllocGameVectorBuffer(GameAllocFn rawNew, size_t bytes) {
+    if (!rawNew || !bytes) return nullptr;
+    if (bytes >= 0x1000) {
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(rawNew(bytes + 0x27));
+        if (!raw) return nullptr;
+        const uintptr_t aligned = (raw + 0x27) & ~static_cast<uintptr_t>(0x1F);
+        *reinterpret_cast<uintptr_t*>(aligned - 8) = raw;
+        return reinterpret_cast<uint8_t*>(aligned);
+    }
+    return static_cast<uint8_t*>(rawNew(bytes));
 }
 
 uintptr_t Fleet_LastProvider() {
@@ -1543,14 +1564,14 @@ void FleetInjectOfflineList(uintptr_t provider) {
     // and every injection returned silently (playtest 2, 2026-12-15).
     // Playtest 5: the block MUST come from the game's allocator -- the destroy path validates
     // the [block-8] arena back-pointer and traps (_invoke_watson) on a CRT malloc block.
-    GameAllocFn gameNew = ResolveGameNew();
+    GameAllocFn gameNew = ResolveGameRawNew();
     if (!gameNew) {
         static volatile LONG noalloc = 0;
         if (InterlockedIncrement(&noalloc) <= 3)
             Log("[fleet] injection disabled: game operator new unresolved (set_vehicle_data_list row missing)");
         return;
     }
-    uint8_t* entries = static_cast<uint8_t*>(gameNew(static_cast<size_t>(n) * kVehicleDataSize));
+    uint8_t* entries = AllocGameVectorBuffer(gameNew, static_cast<size_t>(n) * kVehicleDataSize);
     if (!entries) return;
     // Playtests 3/4: a zero CryString handle (entry+0x00 name or the +0x110 cloned string)
     // crashes the terminal's string getter, so a failed fill aborts the injection instead of
@@ -1574,7 +1595,7 @@ void FleetInjectOfflineList(uintptr_t provider) {
 
 namespace {
 
-static bool ReadableRange(uintptr_t addr, size_t len) {
+bool ReadableRange(uintptr_t addr, size_t len) {
     if (!len) return true;
     if (addr < 0x10000 || addr > 0x00007FFFFFFFFFFFull || addr + len < addr || addr + len > 0x0000800000000000ull)
         return false;
@@ -1607,7 +1628,7 @@ bool ReadTerminal(uintptr_t kiosk, uintptr_t provider, TerminalSnapshot& s) {
         if (end < begin || (end - begin) % 0x16C0 || (end - begin) / 0x16C0 > 8192) return false;
         if (end > begin && !ReadableRange(begin, end - begin)) return false;
         s.rows = static_cast<int64_t>((end - begin) / 0x16C0);
-        s.maxShipClass = Rd<int32_t>(kiosk + 0xA78);           // MaxShipDockingClass (synced field +0xA70)
+        s.maxShipClass = Rd<int32_t>(kiosk + 0xA48);           // MaxShipDockingClass (synced field +0xA40)
         s.maxGroundClass = Rd<int32_t>(kiosk + 0xA88);         // MaxGroundDockingClass
         s.selected = Rd<int64_t>(kiosk + 0x2D8 + 0x48);        // CurrentVehicleIndex
         s.deliverySystem = Rd<int64_t>(kiosk + 0x1F8 + 0x48);  // DeliverySystemSetup
@@ -1839,7 +1860,7 @@ void WatchTerminal(DWORD now) {
     const uintptr_t kiosk = g_openKiosk;
     if (!kiosk || now - g_openKioskAt > 180000 || now - last < 500 || lines > 300) return;
     last = now;
-    if (ReadVtable(kiosk) != g_openKioskVtable) return;   // the terminal streamed out
+    if (ReadVtable(kiosk) != g_openKioskVtable) { g_openKiosk = 0; return; }   // the terminal streamed out
     // Playtest 8: force the stored rows' Retrieve bindings before the snapshot, so the change
     // line reports the patched state (see PatchStoredRows).
     {

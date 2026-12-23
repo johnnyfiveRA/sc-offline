@@ -382,7 +382,22 @@ static uint64_t LocalPlayerId() {
 }
 
 static void FindClassGuids(uintptr_t registry, const uintptr_t* classes) {
-    const uintptr_t head = Rd<uintptr_t>(registry + 0x58);
+    // 5.0.204: GUID std::map _Myhead at registry+0x58; 5.0.205: lock shrank by 0x10 -> registry+0x48.
+    // Read the exact displacement from CEntityClassRegistry::FindClassByGUID (vt[3]): mov r10, [rsi+disp8].
+    size_t guidMapOff = 0x48;
+    const uintptr_t vt = Rd<uintptr_t>(registry);
+    const auto* fn = reinterpret_cast<const uint8_t*>(Rd<uintptr_t>(vt + 0x18));
+    if (fn) {
+        for (size_t i = 0; i < 0xA0; ++i) {
+            if (fn[i] == 0x4C && fn[i + 1] == 0x8B && fn[i + 2] == 0x56 &&
+                fn[i + 4] == 0x49 && fn[i + 5] == 0x8B && fn[i + 6] == 0xD2 &&
+                fn[i + 7] == 0x49 && fn[i + 8] == 0x8B && fn[i + 9] == 0x4A && fn[i + 10] == 0x08) {
+                guidMapOff = fn[i + 3];
+                break;
+            }
+        }
+    }
+    const uintptr_t head = Rd<uintptr_t>(registry + guidMapOff);
     uintptr_t stack[256];
     int sp = 0;
     const uintptr_t root = Rd<uintptr_t>(head + 0x08);
@@ -544,13 +559,15 @@ bool FleetFillUiEntries(uint8_t* out, int n) {
         if (!namePtr && g_strInit) g_strInit(&namePtr);
         if (!namePtr) ok = false;
         memcpy(u + 0x00, &namePtr, sizeof(namePtr));          // per-entry CryString name handle
-        // +0x110: cloned by the entry-copy path for every entry (0x6012edc lea rcx,[rbx+0x110]
-        // -> 0x46b2b0 -> getter 0x467770). Its own handle, same text; zero => crash.
+        // +0x110: CryStringT<wchar_t> location/status string (copied via UTF-16 copy ctor
+        // 0x39C960, which copies len*2 bytes). Passing an ASCII CryStringT<char> from g_strCtor
+        // overread the heap by 2x and rendered ASCII pairs as UTF-16 tofu boxes. Use the empty
+        // CryString sentinel (len=0, alloc=0) so the UI falls through cleanly to "--" (or real
+        // station name when stored) and both copy (len==0) and dtor (alloc<=0) are safe no-ops.
         uint64_t str110 = 0;
-        if (g_strCtor) g_strCtor(&str110, (g_ships && i < g_shipCount) ? g_ships[i].name : "");
-        if (!str110 && g_strInit) g_strInit(&str110);
+        if (g_strInit) g_strInit(&str110);
         if (!str110) ok = false;
-        memcpy(u + 0x110, &str110, sizeof(str110));           // cloned-string field (+0x110)
+        memcpy(u + 0x110, &str110, sizeof(str110));           // empty UTF-16 location/status handle (+0x110)
         // +0x118: copied raw by the entry-copy fn (0x6012f1e), never cloned, no dtor. The zero
         // qword is the prime tofu suspect for the terminal's LOCATION column (playtest 5);
         // a valid EMPTY string handle should render blank instead. Experiment: if the tofu
@@ -590,7 +607,7 @@ uintptr_t __fastcall Hook_EntitlementsArray(uintptr_t result) {
         if (begin != end) return r;   // the game's own records exist; never touch them
         const int n = g_shipsBuilt ? g_shipCount : 0;
         const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
-        const uintptr_t base = reinterpret_cast<uintptr_t>(sco::Sig("fleet.entitlements_array")) - 0x4D88C0;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         const uintptr_t rva = ret - base;
         static volatile LONG diag = 0;
         if (InterlockedIncrement(&diag) <= 5)

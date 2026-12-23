@@ -450,6 +450,14 @@ static bool PrepareHostKit() {
     // sco-core's game pack publishes teleport.spatial (and, later, the game.* services) under the
     // owner "game" before the built-ins load; the teleport built-in no longer provides it.
     pf.gameServices = true;
+    // Enable async loadout + outfit slots (22-31) by default unless explicitly overridden in env.
+    {
+        char loadoutEnv[2]{};
+        if (!GetEnvironmentVariableA("SCO_LOADOUT_ASYNC", loadoutEnv, sizeof(loadoutEnv)))
+            SetEnvironmentVariableA("SCO_LOADOUT_ASYNC", "1");
+        if (!GetEnvironmentVariableA("SCO_LOADOUT_OUTFIT", loadoutEnv, sizeof(loadoutEnv)))
+            SetEnvironmentVariableA("SCO_LOADOUT_OUTFIT", "1");
+    }
 #ifdef SCO_OFFLINE_G13_HOST
     ConfigurePrivateSession(pf);
 #endif

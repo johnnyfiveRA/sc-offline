@@ -43,7 +43,7 @@ static bool PositionLooksValid(const double p[3]) {
 bool GetLocalPlayer(uintptr_t& actor, uintptr_t& entity) {
     const uintptr_t mgr = *g_tp.clientMgr;
     if (!mgr) return false;
-    const uintptr_t sub = Rd<uintptr_t>(mgr + 0xF0);
+    const uintptr_t sub = Rd<uintptr_t>(mgr + 0xE0);
     if (!sub) return false;
     const uintptr_t info = VCall<uintptr_t>(sub, 0x2E8);
     if (!info) return false;

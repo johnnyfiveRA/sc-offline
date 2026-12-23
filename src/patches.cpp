@@ -96,13 +96,24 @@ static uint64_t __fastcall Hook_PlayerSessionInit(void* self) {
     if (!self || !g_playerAccountCtor || !g_playerAccountDtor || !g_offlineStrCtor || !g_offlineStrDtor)
         return rc;
     const auto* bytes = static_cast<const uint8_t*>(self);
-    // CPlayerSessionManager_Deprecated::m_accounts (std::map at +0x28) stores size at +0x38.
-    // On 4.x (!IsOnline) Init() already inserts default_1; on 5.0+ that block was dead-code-eliminated.
-    if (*reinterpret_cast<const uint64_t*>(bytes + 0x38) != 0)
-        return rc;
-
     void* const* vt = *reinterpret_cast<void* const* const*>(self);
     if (!vt || !vt[0x00 / 8] || !vt[0x18 / 8])
+        return rc;
+
+    // CPlayerSessionManager_Deprecated::m_accounts (std::unordered_map, _List._Mysize at +0x10).
+    // 5.0.204: m_accounts at +0x28 (_Mysize at +0x38); 5.0.205: m_accounts at +0x18 (_Mysize at +0x28).
+    // Read the exact m_accounts displacement from LocalSessionStart (vt[0]): lea rcx, [rsi + disp8].
+    size_t accountsOff = 0x18;
+    const auto* lss = static_cast<const uint8_t*>(vt[0x00 / 8]);
+    for (size_t i = 0; i < 0xC0; ++i) {
+        if (lss[i] == 0x48 && lss[i + 1] == 0x8D && lss[i + 2] == 0x4E &&
+            lss[i + 4] == 0x48 && lss[i + 5] == 0x8D && lss[i + 6] == 0x54 && lss[i + 7] == 0x24) {
+            accountsOff = lss[i + 3];
+            break;
+        }
+    }
+    // On 4.x (!IsOnline) Init() already inserts default_1; on 5.0+ that block was dead-code-eliminated.
+    if (*reinterpret_cast<const uint64_t*>(bytes + accountsOff + 0x10) != 0)
         return rc;
 
     alignas(16) uint8_t username[32]{};
@@ -143,7 +154,7 @@ static PatchStatus PatchOfflinePlayerAccount() {
 
     st.sites = 1;
     const sco::hook::Error e = sco::hook::InstallDetour(
-        initFn, 7, reinterpret_cast<void*>(&Hook_PlayerSessionInit),
+        initFn, 0, reinterpret_cast<void*>(&Hook_PlayerSessionInit),
         reinterpret_cast<void**>(&g_origPlayerSessionInit));
     if (e != sco::hook::Error::None) {
         st.err = (e == sco::hook::Error::Protect) ? sco::hook::LastOsError() : 0;
@@ -1107,13 +1118,13 @@ static PatchStatus PatchSetLocalPlayerId() {
 
     uint8_t stub[32]{};
     size_t n = 0;
-    stub[n++] = 0x48; stub[n++] = 0x8B; stub[n++] = 0x57; stub[n++] = 0x10; // mov rdx, [rdi+0x10]
+    memcpy(stub + n, site, 4); n += 4; // 5.0.204: mov rdx, [rdi+0x10] / 5.0.205: mov rdx, [rcx+0x10]
     stub[n++] = 0x48; stub[n++] = 0x85; stub[n++] = 0xD2;                   // test rdx, rdx
     stub[n++] = 0x75; stub[n++] = 0x0A;                                     // jnz +10
     stub[n++] = 0x48; stub[n++] = 0xBA;                                     // movabs rdx, kOfflineGeid
     const uint64_t kGeid = 299999999999ULL;
     memcpy(stub + n, &kGeid, 8); n += 8;
-    stub[n++] = 0x48; stub[n++] = 0x8B; stub[n++] = 0x01;                   // mov rax, [rcx]
+    memcpy(stub + n, site + 4, 3); n += 3; // 5.0.204: mov rax, [rcx] / 5.0.205: mov rcx, r8
     const intptr_t dBack = (site + 7) - (cave + n + 5);
     const intptr_t dCave = cave - (site + 5);
     if (dBack < INT32_MIN || dBack > INT32_MAX || dCave < INT32_MIN || dCave > INT32_MAX) {

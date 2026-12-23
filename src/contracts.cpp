@@ -1050,7 +1050,7 @@ static int TestCommand() {
          : !_stricmp(word, "drop") ? 4 : !_stricmp(word, "clear") ? 5 : 0;
 }
 
-constexpr size_t kWalletUec = 0xD8;
+constexpr size_t kWalletUec = 0xC8;   // 5.0.205: CWallet aUEC balance (0x78 wrapper + 0x50; was 0xD8 in 5.0.204)
 static int64_t g_walletSaved = -1;
 
 static bool WalletPath(char path[MAX_PATH]) { return ModLogSibling(path, MAX_PATH, "wallet.txt"); }
